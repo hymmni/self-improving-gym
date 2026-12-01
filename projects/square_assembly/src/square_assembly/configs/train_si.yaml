@@ -22,6 +22,8 @@ clip_ratio_base: 0.001     # 평균으로 재므로(dppo.reduce_logp) 이렇게 
 clip_ratio_rate: 3         # 그 사이는 지수적으로 넓어진다
 gamma_denoising: 0.99      # 디노이징 할인 — 노이즈가 많은 앞 단계일수록 어드밴티지를 덜 반영
 min_denoising_std: 0.1     # 탐색 노이즈 하한(정규화된 행동 단위). 샘플링·로그확률 공통, 마지막 단계에도 적용
+min_logprob_std: null      # 로그확률 쪽 하한만 따로(null=min_denoising_std와 같음). 원본의 min_logprob_denoising_std.
+                           # min_denoising_std=0 + 0.1이면 롤아웃은 노이즈 없는 평가와 같고 확률비는 안정적이다
 update_epochs: 4           # 한 배치를 몇 번 재사용하는가. 이게 DDPO-SF 대비 유일한 이득원이다
 gae_lambda: 0.95
 value_coef: 0.5

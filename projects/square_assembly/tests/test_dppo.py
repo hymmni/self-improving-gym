@@ -154,3 +154,22 @@ def test_critic_can_step_with_every_ppo_minibatch():
         _run_update(policy, fns, cond, xs, critic, opt, logp_batch=10, update_epochs=2, critic_per_minibatch=flag)
         counts[flag] = n[0]
     assert counts == {False: 2, True: 6}   # 30쌍 / 10 = 미니배치 3개 x 2 epoch
+
+
+def test_separate_logprob_floor_keeps_rollout_noise_free_but_scores_every_step():
+    """샘플링 하한 0 + 로그확률 하한 0.1(2026-12-02, DPPO 원본의 두 하한 분리): 롤아웃의 마지막 단계는
+    노이즈 없는 평가처럼 결정론적이고, 로그확률은 그 단계까지 0.1 가우시안으로 유한하게 잰다."""
+    from square_assembly.policies.diffusion.ddpo import _transition
+    from square_assembly.scripts.train_si import _bind_sampler
+    policy, _, cond, _ = _tiny_update_setup()
+    sch = policy.inference_scheduler
+    fns = _bind_sampler(eta=1.0, min_std=0, logp_min_std=0.1)
+    with torch.no_grad():
+        _, xs = fns.sample_with_trace(policy.unet, sch, cond, (6, 4, 3), "cpu")
+        t = sch.timesteps[-1].expand(6)
+        mean, _ = _transition(sch, xs[-2], policy.unet(xs[-2], t, cond), t)
+        assert torch.allclose(xs[-1], mean)                               # 마지막 단계에 탐색 노이즈가 없다
+        lp = fns.step_logp_elem(policy.unet, sch, cond, xs[-2], xs[-1], t)
+    # 평균에 정확히 놓였으므로 원소별 로그확률은 N(0, 0.1²)의 최대값 그대로
+    assert torch.allclose(lp, torch.full_like(lp, -np.log(0.1) - 0.5 * np.log(2 * np.pi)), atol=1e-5)
+    assert _bind_sampler(eta=1.0, min_std=0.1).step_logp.keywords["min_std"] == 0.1   # 기본은 예전처럼 공통

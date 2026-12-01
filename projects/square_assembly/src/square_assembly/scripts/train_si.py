@@ -337,11 +337,19 @@ def _save_checkpoint(policy, cfg, out_path, epoch, task_cfg, policy_cfg, policy_
 
 # ------------------------------------------------------------------------ main
 
-def _bind_sampler(eta, min_std):
+def _bind_sampler(eta, min_std, logp_min_std=None):
     """ddpo 함수들에 샘플러 설정(DDIM eta, 노이즈 하한)을 묶는다 — 롤아웃(`sample_with_trace`)과
-    업데이트(`step_logp*`)가 서로 다른 전이를 쓰면 로그확률이 조용히 틀리므로 한 곳에서만 정한다."""
-    return SimpleNamespace(**{name: partial(getattr(ddpo_module, name), eta=eta, min_std=min_std)
-                              for name in ("sample_with_trace", "step_logp", "step_logp_elem")})
+    업데이트(`step_logp*`)가 서로 다른 전이를 쓰면 로그확률이 조용히 틀리므로 한 곳에서만 정한다.
+
+    `logp_min_std`(None이면 `min_std`와 같음)는 로그확률 쪽 하한만 따로 둔다 — DPPO 원본의
+    min_sampling_denoising_std / min_logprob_denoising_std 분리. 샘플링 하한 0 + 로그확률 하한 0.1이면
+    롤아웃은 노이즈 없는 평가와 같은 분포로 돌고, 표준편차가 작은(또는 0인 마지막) 단계의 확률비는
+    0.1 가우시안으로 재서 수치가 안정된다(원본도 두 하한이 다를 때 잘림 보정 없이 이렇게 쓴다)."""
+    logp_min_std = min_std if logp_min_std is None else logp_min_std
+    fns = {"sample_with_trace": partial(ddpo_module.sample_with_trace, eta=eta, min_std=min_std)}
+    fns.update({name: partial(getattr(ddpo_module, name), eta=eta, min_std=logp_min_std)
+                for name in ("step_logp", "step_logp_elem")})
+    return SimpleNamespace(**fns)
 
 
 def _pair_logp_nograd(policy, ddpo_module, global_cond_all, xs_all, timesteps_all,
@@ -495,9 +503,11 @@ def main(cfg: DictConfig):
     maybe_speed_up_inference(policy, cfg.get("ddim_steps") or None, eta=cfg.get("ddim_eta", 1.0))
     eta = getattr(policy, "inference_step_kwargs", {}).get("eta", 1.0)
     min_std = cfg.get("min_denoising_std") if cfg.algo == "dppo" else None
+    logp_min_std = cfg.get("min_logprob_std") if cfg.algo == "dppo" else None
+    logp_floor = min_std if logp_min_std is None else logp_min_std   # 로그확률에 실제 쓰이는 하한
     if eta <= 0 and not min_std:
         raise ValueError("ddim_eta=0은 단계별 노이즈가 없어 로그확률이 정의되지 않는다 — eta>0으로 돌릴 것.")
-    ddpo_fns = _bind_sampler(eta, min_std)
+    ddpo_fns = _bind_sampler(eta, min_std, logp_min_std)
     policy.encoders.requires_grad_(False)  # 이중 안전판 — collect 단계는 이미 no_grad로 감싸고
     # global_cond를 detach해서 저장하므로 인코더로 그래디언트가 흐를 경로 자체가 없지만,
     # DstgPredictor(step 1)와 같은 원칙으로 명시적으로도 얼려둔다.
@@ -568,7 +578,7 @@ def main(cfg: DictConfig):
         critic_optimizer = torch.optim.Adam(critic.parameters(), lr=cfg.value_lr)
         logger.info(f"DPPO: critic cond_dim={cond_dim} update_epochs={cfg.update_epochs} "
                     f"clip={cfg.clip_ratio_base}~{cfg.clip_ratio} gae_lambda={cfg.gae_lambda} "
-                    f"gamma_denoising={cfg.gamma_denoising} min_denoising_std={min_std} "
+                    f"gamma_denoising={cfg.gamma_denoising} min_denoising_std={min_std} min_logprob_std={logp_floor} "
                     f"ft_denoising_steps={cfg.get('ft_denoising_steps')} "
                     f"reward_scale_running={cfg.get('reward_scale_running')} n_critic_warmup_itr={cfg.get('n_critic_warmup_itr', 0)}")
     reward_scaler = dppo_module.RunningRewardScaler(num_envs=1) if (cfg.algo == "dppo" and cfg.get("reward_scale_running")) else None
@@ -576,8 +586,8 @@ def main(cfg: DictConfig):
     env_seed_counter = cfg.seed0
 
     first_update_checked = False
-    # 노이즈 하한이 있으면 마지막 단계도 확률적이라 로그확률이 있다. 없으면 결정론적이라 뺀다.
-    n_pairs_per_decision = n_steps if min_std else n_steps - 1
+    # 로그확률 하한이 있으면 마지막 단계도 로그확률이 있다. 없으면 결정론적이라 뺀다.
+    n_pairs_per_decision = n_steps if logp_floor else n_steps - 1
     os.makedirs(os.path.dirname(cfg.out) or ".", exist_ok=True)
 
     best_succ_rate, best_R_mean, best_it = -1.0, -np.inf, None
@@ -599,7 +609,7 @@ def main(cfg: DictConfig):
             settings=wandb.Settings(disable_git=True),
             config={k: cfg.get(k) for k in (
                 "algo", "policy_ckpt", "dstg_ckpt", "iterations", "episodes_per_iter", "max_steps", "termination",
-                "lr", "gamma", "statistic", "advantage_norm", "ddim_steps", "ddim_eta", "min_denoising_std",
+                "lr", "gamma", "statistic", "advantage_norm", "ddim_steps", "ddim_eta", "min_denoising_std", "min_logprob_std",
                 "update_epochs", "clip_ratio", "clip_ratio_base", "gae_lambda", "value_lr", "logp_batch", "seed0",
                 "success_bonus", "failure_penalty", "hack_filter_threshold", "zero_failure_dense", "dense_reward",
                 "finetune_encoder", "encoder_lr_scale",
