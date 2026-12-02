@@ -566,9 +566,9 @@ def main(cfg: DictConfig):
         policy.encoders.requires_grad_(True)
         optimizer = torch.optim.Adam([{"params": policy.unet.parameters()},
                                       {"params": policy.encoders.parameters(), "lr": cfg.lr * cfg.get("encoder_lr_scale", 0.1)}],
-                                     lr=cfg.lr)
+                                     lr=cfg.lr, foreach=False)   # foreach는 파라미터 전체 크기 임시 텐서를 만들어 12GB GPU에서 OOM(2026-12-02)
     else:
-        optimizer = torch.optim.Adam(policy.unet.parameters(), lr=cfg.lr)
+        optimizer = torch.optim.Adam(policy.unet.parameters(), lr=cfg.lr, foreach=False)
     critic = critic_optimizer = None
     if cfg.algo == "dppo":
         # cond_dim은 정책이 실제로 내놓는 global_cond에서 재는 게 확실하다 — 설정값을
@@ -703,12 +703,14 @@ def main(cfg: DictConfig):
                 first = np.zeros(len(rewards_upd))
                 first[np.cumsum([0] + list(upd_decision_counts[:-1]))] = 1
                 rewards_upd = reward_scaler(rewards_upd[None], first[None])[0].astype(np.float32)
+            env.env.close(); torch.cuda.empty_cache()   # 업데이트 동안 렌더러(EGL) GPU 메모리를 비운다(12GB GPU OOM, 2026-12-02)
             losses, ppo_info = _dppo_update(
                 policy, ddpo_fns, optimizer, critic, critic_optimizer, global_cond_all,
                 xs_all, rewards_upd, upd_decision_counts,
                 timesteps_all, n_pairs_per_decision, cfg, device, it,
                 global_cond_fn=(lambda js: policy.get_global_cond(_stack_obs([all_obs[j] for j in js], rgb_keys, device)))
                 if finetune_encoder else None)
+            torch.cuda.empty_cache(); env = make_eval_env(task_cfg)   # 업데이트가 잡아 둔 캐시를 돌려준 뒤 렌더러를 다시 만든다
             if not first_update_checked:
                 first_update_checked = True
         else:
