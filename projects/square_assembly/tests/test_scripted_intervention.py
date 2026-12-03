@@ -116,3 +116,85 @@ def test_rot_corrects_a_tilted_wrist_not_just_yaw():
     action, angle = _oracle()._rot(_state(tilt @ _DOWN_Y, handle_dir=0.0))
     assert abs(angle - t) < 1e-6
     assert np.abs(action[:2]).max() > 0.05
+
+
+def test_profile_ramps_setpoint_speed_and_stops_at_target():
+    """모션 프로파일(2026-12-01): 기준점 속도가 a_max씩 오르고, v_max를 넘지 않고, 목표에서 멈춘다."""
+    orc = SquareAssemblyOracle(env=object(), profile=(0.006, 0.0006))
+    cur, target = np.zeros(3), np.array([0.0, 0.0, 0.1])
+    sps = [orc._step_setpoint(cur, target).copy() for _ in range(60)]
+    v = np.diff(np.vstack([cur, *sps])[:, 2])
+    assert abs(v[0] - 0.0006) < 1e-9 and abs(v[1] - 0.0012) < 1e-9   # 가속 구간
+    assert v.max() <= 0.006 + 1e-9 and np.all(np.abs(np.diff(v)) <= 0.0006 + 1e-9)
+    np.testing.assert_allclose(sps[-1], target, atol=1e-6)              # 넘치지 않고 도착
+
+
+def test_drop_target_keeps_low_nut_outside_peg_clearance():
+    """blend 경로(2026-12-01): 너트가 peg 윗면보다 낮으면 peg 중심에서 _PEG_CLEAR_R 밖을 목표로, 높으면 peg 위로."""
+    from square_assembly.runners.square_oracle import _PEG_CLEAR_R
+    s = {"peg": np.array([0.2, 0.1, 0.85]), "nut": np.array([-0.1, 0.1, 0.9]), "grip": np.array([-0.05, 0.1, 0.92])}
+    low = _oracle()._drop_target_xy(s, clear=True)
+    np.testing.assert_allclose(low, [0.2 - _PEG_CLEAR_R + 0.05, 0.1])
+    s["nut"][2] = 1.0
+    np.testing.assert_allclose(_oracle()._drop_target_xy(s, clear=True), [0.25, 0.1])
+
+
+def test_rot_to_peg_picks_handle_toward_robot_base():
+    """peg 단면에 맞추는 90° 대칭 해 중, 90° 이내 회전으로 핸들이 로봇 베이스(-x) 쪽을 향하는 해를 고른다.
+    핸들이 +x에서 30° 돌아 있으면 가까운 해(0°, 30° 회전)는 바깥을 향해 팔이 닿지 않으므로 90°(60° 회전)를 고른다."""
+    class _Raw:
+        peg1_body_id = 0
+        robots = [type("R", (), {"base_pos": np.array([-0.56, 0.0, 0.9])})()]
+        class sim:
+            class data:
+                body_xmat = np.eye(3).reshape(1, 9)
+    a = np.deg2rad(30)
+    s = {"R": _DOWN_X, "nut": np.zeros(3), "peg": np.array([0.2, 0.1, 0.85]),
+         "handle": np.array([np.cos(a), np.sin(a), 0.0]) * 0.054, "wrist": np.array([0.0, -2.9, 2.9])}
+    orc = SquareAssemblyOracle(env=_Raw())
+    _, angle = orc._rot_to_peg(s)
+    assert abs(orc._peg_yaw - np.pi / 2) < 1e-6 and abs(angle - np.deg2rad(60)) < 1e-6
+    # 손목이 하한 근처라 +60° 회전(손목 -60°)이 한계를 넘으면 그 후보는 빠지고, 남는 0°는 바깥(+x)을 향하므로
+    # 맞추지 않는다(회전 0, 오차 0으로 바로 꽂으러 간다)
+    s["wrist"] = np.array([-1.9, -2.9, 2.9])
+    orc = SquareAssemblyOracle(env=_Raw())
+    action, err = orc._rot_to_peg(s)
+    assert np.isnan(orc._peg_yaw) and err == 0.0
+    np.testing.assert_allclose(action, 0.0)
+
+
+def test_rot_to_peg_wrist_margin_admits_candidate_just_inside_limit():
+    """손목 여유 _WRIST_MARGIN(2026-12-02): 회전 후 손목이 한계 0.19rad 안쪽이면 후보로 남는다(예전 0.2는 뺐다 -
+    개입 시작 상태 12/135에서 바깥 후보만 남아 팔이 닿지 않았다)."""
+    class _Raw:
+        peg1_body_id = 0
+        robots = [type("R", (), {"base_pos": np.array([-0.56, 0.0, 0.9])})()]
+        class sim:
+            class data:
+                body_xmat = np.eye(3).reshape(1, 9)
+    a = np.deg2rad(-22)                                   # 핸들 +x에서 -22°: 후보 0°(바깥)와 -90°(68° 회전)
+    s = {"R": _DOWN_X, "nut": np.zeros(3), "peg": np.array([0.23, 0.1, 0.85]),
+         "handle": np.array([np.cos(a), np.sin(a), 0.0]) * 0.054,
+         "wrist": np.array([2.897 - 0.19 - np.deg2rad(68), -2.897, 2.897])}
+    orc = SquareAssemblyOracle(env=_Raw())
+    orc._rot_to_peg(s)
+    assert abs((orc._peg_yaw + np.pi / 2 + np.pi) % (2 * np.pi) - np.pi) < 1e-6   # -90° (= 270°)
+
+
+def test_hand_peg_gap_depends_on_finger_axis():
+    """avoid_peg(2026-12-03): 손 그림자는 손가락 축으로 ±11cm라, peg가 손가락 축 방향 9cm에 있으면 겹치고(음수)
+    수직 방향 9cm면 떨어져 있다(양수)."""
+    from square_assembly.runners.square_oracle import hand_peg_gap
+    peg = np.array([[x, y] for x in (0.074, 0.106) for y in (-0.016, 0.016)])   # 중심 (0.09, 0), 반폭 1.6cm
+    assert hand_peg_gap(np.zeros(2), 0.0, peg) < 0                      # 손가락 축 = x → peg 쪽
+    assert abs(hand_peg_gap(np.zeros(2), np.pi / 2, peg) - (0.074 - 0.045)) < 1e-9   # 손가락 축 = y
+
+
+def test_approach_z_lifts_only_when_path_passes_peg():
+    """avoid_peg: 그리퍼→잡을 점 직선이 peg 가까이를 지나면 peg 윗면 + 손 아랫면 높이 위로, 아니면 그대로."""
+    from square_assembly.runners.square_oracle import _HAND_BOTTOM_DZ, _PEG_TOP_Z
+    orc = SquareAssemblyOracle(env=object(), avoid_peg=True)
+    s = {"grip": np.array([0.28, 0.12, 0.92]), "peg": np.array([0.23, 0.1, 0.85])}
+    assert orc._approach_z(s, [0.14, 0.12], 0.89) == _PEG_TOP_Z + _HAND_BOTTOM_DZ   # peg를 가로지른다
+    s["grip"] = np.array([0.0, 0.4, 0.92])
+    assert orc._approach_z(s, [0.0, 0.3], 0.89) == 0.89                             # peg에서 멀다
