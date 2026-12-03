@@ -198,3 +198,15 @@ def test_approach_z_lifts_only_when_path_passes_peg():
     assert orc._approach_z(s, [0.14, 0.12], 0.89) == _PEG_TOP_Z + _HAND_BOTTOM_DZ   # peg를 가로지른다
     s["grip"] = np.array([0.0, 0.4, 0.92])
     assert orc._approach_z(s, [0.0, 0.3], 0.89) == 0.89                             # peg에서 멀다
+
+
+def test_rot_delta_to_turns_toward_any_target_frame():
+    """regrasp(2026-12-04): 기운 접근·너트 수평 맞춤에 쓰는 일반 회전 — 같으면 0, 아니면 남은 각을 돌려준다."""
+    from square_assembly.runners.square_oracle import rot_delta_to
+    action, angle = rot_delta_to(_DOWN_X, _DOWN_X, 0.4)
+    assert angle < 1e-6 and np.allclose(action, 0.0)
+    t = np.deg2rad(20)   # 접근 축을 y축으로 20° 기울인 목표
+    tilt = np.array([[np.cos(t), 0, np.sin(t)], [0, 1, 0], [-np.sin(t), 0, np.cos(t)]])
+    action, angle = rot_delta_to(_DOWN_X, tilt @ _DOWN_X, 1.0)
+    assert abs(angle - t) < 1e-6
+    np.testing.assert_allclose(action, [0, t / 0.5, 0], atol=1e-9)   # y축 회전, OSC 스케일 0.5rad

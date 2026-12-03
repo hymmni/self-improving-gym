@@ -50,11 +50,18 @@ _PEG_TOP_Z = 0.95
 _HAND_PEG_MARGIN = 0.01
 # 그리퍼가 닿는 베이스 수평 거리. 0.82m(x 0.26)에서 액션이 최대인데 더 못 나가고 처졌다(time/demo_74, 팔꿈치 관절 한계, 2026-12-03)
 _REACH_XY = 0.83
+# regrasp(2026-12-04): 손잡이를 기울기에 맞춰 한 번에 잡는 최대 기울기. 넘으면 접근이 거의 수평이라 끌어와 눕힌 뒤 다시 잡는다
+_TILT_DIRECT_MAX = np.deg2rad(45)
+_DROP_FROM_PEG = 0.2   # 끌어와 내려놓을 너트 중심: peg에서 베이스 쪽으로 20cm(두 peg와 모두 떨어지고 팔이 편히 닿는 곳)
+_MAX_PULLS = 2
+_APPROACH_TILTS = np.deg2rad([0, 20, 40, 60])  # 수직으로 안 닿으면 손을 바깥쪽(베이스 반대)으로 이만큼 기울여 본다
+_HANDLE_GEOM = "SquareNut_g4"
 
 # 각 페이즈의 스텝 상한 — 조건을 못 맞춰도 여기서 다음(또는 재시도)으로 넘어간다.
 _TIMEOUT = {
     "release": 10, "clear": 40, "align": 80, "descend": 60, "grasp": 10,
     "lift": 40, "over_peg": 80, "insert": 60, "open": 5, "retreat": 15,
+    "pull_move": 100, "pull_down": 40, "give_up": 10 ** 9,
 }
 
 
@@ -76,8 +83,11 @@ def rot_delta_toward(cur, yaw, rot_cap):
     """
     x = np.array([np.cos(yaw), np.sin(yaw), 0.0])
     z = np.array([0.0, 0.0, -1.0])
-    target = np.column_stack([x, np.cross(z, x), z])
+    return rot_delta_to(cur, np.column_stack([x, np.cross(z, x), z]), rot_cap)
 
+
+def rot_delta_to(cur, target, rot_cap):
+    """그리퍼 회전행렬 cur를 target으로 돌리는 OSC delta 회전(axis-angle), (delta, 남은 각)."""
     dR = target @ cur.T
     angle = float(np.arccos(np.clip((np.trace(dR) - 1) / 2, -1.0, 1.0)))
     if angle < 1e-6:
@@ -109,6 +119,47 @@ def hand_peg_gap(center_xy, finger_yaw, peg_pts, half=_HAND_HALF):
         c, proj = center_xy @ a, peg_pts @ a
         gap = max(gap, max(proj.min() - (c + r), (c - r) - proj.max()))
     return gap
+
+
+def ik_reachable(raw, target, approach=(0.0, 0.0, -1.0), iters=150, tol=0.01):
+    """grip site를 target에, 접근 축(site z열)을 approach로 보내는 팔 관절각이 관절 한계 안에 있나(감쇠 최소제곱 IK).
+    sim 데이터 복사본에서 풀어 실제 sim은 건드리지 않는다. 충돌은 보지 않는다(peg 회피는 hand_peg_gap이 따로 본다)."""
+    import mujoco
+
+    m, d0 = raw.sim.model._model, raw.sim.data._data
+    robot = raw.robots[0]
+    site = robot.eef_site_id[robot.arms[0]]
+    qi = np.asarray(robot._ref_joint_pos_indexes)
+    vi = np.asarray(robot._ref_joint_vel_indexes)
+    lo, hi = m.jnt_range[np.asarray(robot._ref_joint_indexes)].T
+    d = mujoco.MjData(m)
+    jp, jr = np.zeros((3, m.nv)), np.zeros((3, m.nv))
+    a = np.asarray(approach, dtype=float)
+    # 지금 자세에서 풀면 국소해에 갇혀 닿는 점을 놓쳤다(time/demo_84) — 로봇 기본 자세에서도 한 번 더 푼다
+    for start in (d0.qpos[qi], np.asarray(robot.init_qpos)):
+        d.qpos[:] = d0.qpos
+        d.qpos[qi] = start
+        if _ik_solve(m, d, site, qi, vi, lo, hi, target, a, jp, jr, iters, tol):
+            return True
+    return False
+
+
+def _ik_solve(m, d, site, qi, vi, lo, hi, target, a, jp, jr, iters, tol):
+    import mujoco
+
+    for _ in range(iters):
+        mujoco.mj_kinematics(m, d)
+        mujoco.mj_comPos(m, d)
+        e_p = np.asarray(target) - d.site_xpos[site]
+        e_r = np.cross(d.site_xmat[site].reshape(3, 3)[:, 2], a)
+        if np.linalg.norm(e_p) < tol and np.linalg.norm(e_r) < 0.05:
+            return True
+        mujoco.mj_jacSite(m, d, jp, jr, site)
+        J = np.vstack([jp[:, vi], jr[:, vi]])
+        e = np.concatenate([e_p, e_r])
+        dq = J.T @ np.linalg.solve(J @ J.T + 1e-3 * np.eye(6), e)
+        d.qpos[qi] = np.clip(d.qpos[qi] + dq, lo, hi)
+    return False
 
 
 def _circle(center, r, n=24):
@@ -209,16 +260,21 @@ class SquareAssemblyOracle:
             나지만, 집은 각도 그대로(실측 최대 44° 어긋남) 꽂는 건 실제 로봇에선 안 된다(2026-12-01).
         keep_grasp (bool): 넘겨받을 때 이미 너트(손잡이든 몸통이든)를 쥐고 있으면 놓지 않고 바로 들어 올려 꽂는다.
             놓고 다시 집으면 peg 위나 공중에서 놓친 너트가 뒤집히거나 서 버렸다(개입 시작 상태 135개 중 5개, 2026-12-03).
-            야매 성공(몸통을 쥔 채 꽂기)도 성공으로 치기로 한 뒤에 넣었다(2026-12-03 사용자).
+            regrasp와 함께 쓰면 손잡이를 쥐고 있을 때만 바로 들고, 몸통을 쥐고 있으면 끌어오기로 쓴다.
         avoid_peg (bool): peg 옆 너트를 집을 때 그리퍼가 peg에 부딪히지 않게 한다. (1) 잡을 곳을 손잡이와 고리 벽 4개 중
             손 몸통 그림자(손가락 축 ±11cm)가 peg와 겹치지 않는 곳으로 고르고(손잡이 우선), (2) 지금 위치에서 그 점까지의
             직선이 peg 가까이를 지나면 peg 윗면보다 높이 떠서 간다. 손잡이가 peg에서 9cm 떨어져도 손가락 축이 peg를 향하면
             손 몸통이 peg 윗면에 얹혀 못 내려갔다(개입 시작 상태 4/135, 2026-12-03).
+        regrasp (bool): 꽂을 때는 항상 손잡이를 쥔다(2026-12-04 사용자 결정 — 아무 데나 쥐고 꽂으면 데이터 갈래가 늘고
+            고리를 쥐고 떨어뜨리는 성공은 운에 달렸다). 시도마다 판정한다: 손잡이가 닿고 peg를 피하고 기울기가
+            _TILT_DIRECT_MAX 이하면 한 번에(direct, 기울기에 맞춘 자세로), 아니면 닿는 곳을 쥐고 peg에서 떨어진 곳으로 끌어와
+            내려놓은 뒤 다시 판정(pull, 최대 _MAX_PULLS번), 너트 어디에도 팔이 닿지 않으면 불가(infeasible=True, 멈춘다).
+            avoid_peg를 포함한다.
     """
 
     def __init__(self, env, carry_z=1.02, grasp_dz=0.004, insert_z=0.85, retreat_z=1.06,
                  pos_cap=0.5, rot_cap=0.4, profile=None, blend=False,
-                 align_peg=False, hover_dz=0.06, keep_grasp=False, avoid_peg=False):
+                 align_peg=False, hover_dz=0.06, keep_grasp=False, avoid_peg=False, regrasp=False):
         self.raw = getattr(env, "env", env)
         self.carry_z = carry_z
         self.grasp_dz = grasp_dz
@@ -231,7 +287,14 @@ class SquareAssemblyOracle:
         self.align_peg = align_peg
         self.hover_dz = hover_dz
         self.keep_grasp = keep_grasp
-        self.avoid_peg = avoid_peg
+        self.avoid_peg = avoid_peg or regrasp
+        self.regrasp = regrasp
+        self.infeasible = False
+        self._mode = None  # regrasp: "direct" | "pull" — release마다 다시 판정
+        self._lift_z0 = None  # regrasp: 들기 시작할 때 너트 높이
+        self._level = False  # regrasp: 너트가 크게 기운 채 쥐었으면 옮기며 수평으로 되돌린다
+        self._approach = None  # regrasp: 접근 축(그리퍼 site z열, 물체 쪽) 또는 "normal"(너트 법선 반대, 매 스텝 갱신)
+        self._pulls = 0
         self._grasp_gid = None  # avoid_peg: 잡을 너트 박스 geom(손잡이 또는 고리 벽). release마다 다시 고른다
         self._sp = self._sv = None  # 프로파일 기준점 위치·속도(m, m/step)
         self._peg_yaw = None  # align_peg 목표 핸들 방향(들어 올릴 때 정하고 release까지 고정)
@@ -242,22 +305,107 @@ class SquareAssemblyOracle:
     def reset(self):
         self._sp = self._sv = None
         self.attempts = 0
+        self.infeasible = False
+        self._pulls = 0
         self._go("release")
 
     def _go(self, phase):
         if phase == "release":
             self._peg_yaw = None
             self._grasp_gid = None
+            self._mode = None
+            self._approach = None
         self.phase = phase
         self._t = 0
 
     def _state(self):
         return read_privileged_state(self.raw)
 
-    def _holding(self):
-        """양 손가락 패드가 너트(손잡이·고리 어디든)에 닿아 있나."""
+    def _holding(self, geoms=None):
+        """양 손가락 패드가 너트(geoms 없으면 손잡이·고리 어디든)에 닿아 있나."""
         grip = self.raw.robots[0].gripper[self.raw.robots[0].arms[0]]
-        return bool(self.raw._check_grasp(grip, [f"SquareNut_g{i}" for i in range(5)]))
+        return bool(self.raw._check_grasp(grip, geoms or [f"SquareNut_g{i}" for i in range(5)]))
+
+    def _nut_R(self):
+        return self.raw.sim.data.body_xmat[self.raw.obj_body_id[self.raw.nuts[getattr(self.raw, "nut_id", 0)].name]].reshape(3, 3)
+
+    def _nut_normal(self):
+        """너트 면의 법선(위쪽 부호). 기울기 = arccos(n_z)."""
+        n = self._nut_R()[:, 2]
+        return n if n[2] >= 0 else -n
+
+    def _plan(self, s):
+        """regrasp: (mode, 잡을 박스 geom). 손잡이를 한 번에 잡을 수 있으면 direct, 아니면 닿는 박스로 pull, 아무 데도 안 닿으면 infeasible."""
+        m, pos = self.raw.sim.model, self.raw.sim.data.geom_xpos
+        gids = self._nut_box_geoms()
+        handle = m.geom_name2id(_HANDLE_GEOM)
+        # 닿는지는 역기구학으로 — 거리 근사(_REACH_XY)는 높이·자세를 못 봤다(2026-12-04). 접근 축 후보를 차례로 본다
+        tilt = np.arccos(np.clip(self._nut_normal()[2], -1, 1))
+        appr = {g: self._approach_for(g, normal=(g == handle and tilt > np.deg2rad(5))) for g in gids}
+        reach = [g for g in gids if appr[g] is not None]
+        if not reach:
+            # 불가는 넘겨받은 직후 첫 판정에서만 — 그 뒤에 안 닿게 된 건 오라클이 밀어낸 것이라 오라클 실패로 남긴다
+            if self.attempts <= 1 and self._pulls == 0:
+                return "infeasible", None
+            reach = gids
+            appr = {g: np.array([0.0, 0.0, -1.0]) for g in gids}
+        peg = np.vstack(s["peg_boxes"])
+        clear = lambda g: self._clearance(g, peg)
+        pick = lambda mode, g: (self.__setattr__("_approach", appr[g]), (mode, g))[1]
+        # 접근 기울기(너트 법선 접근은 0으로 친다). 평평한 너트를 50°로 기울여 잡으러 가면 손가락이 바닥에 걸렸다(time/demo_84)
+        lean = lambda g: 0.0 if isinstance(appr[g], str) else float(np.arccos(np.clip(-appr[g][2], -1, 1)))
+        if handle in reach and clear(handle) > _HAND_PEG_MARGIN and tilt <= _TILT_DIRECT_MAX and lean(handle) <= np.deg2rad(21):
+            return pick("direct", handle)
+        if self._pulls >= _MAX_PULLS:
+            return pick("direct", handle) if handle in reach else pick("pull", reach[0])
+        # 끌어오기는 어디를 쥐어도 된다 — 손잡이에 박힌 고리 벽만 뺀다(손가락이 손잡이에 걸린다, time/demo_22)
+        stuck = min((g for g in gids if g != handle), key=lambda g: np.linalg.norm(pos[g] - pos[handle]))
+        cands = [g for g in reach if g != stuck] or reach
+        # peg를 피하는 후보 중 가장 높은 것(기울어 기댄 너트는 위쪽 벽이 손이 닿기 쉽다), 없으면 가장 덜 겹치는 것
+        ok = [g for g in cands if clear(g) > _HAND_PEG_MARGIN]
+        # 덜 기울여 닿는 것 → 높은 것(기울어 기댄 너트는 위쪽 벽이 손이 닿기 쉽다)
+        return pick("pull", min(ok, key=lambda g: (round(lean(g), 3), -pos[g][2])) if ok else max(cands, key=clear))
+
+    def _approach_for(self, g, normal=False):
+        """박스 g를 잡을 수 있는 접근 축(단위벡터, 물체 쪽). normal이면 너트 법선 반대를 먼저 본다. 안 닿으면 None."""
+        p = self.raw.sim.data.geom_xpos[g]
+        if normal and ik_reachable(self.raw, p, -self._nut_normal()):
+            return "normal"
+        out = p[:2] - self.raw.robots[0].base_pos[:2]
+        out = out / np.linalg.norm(out)
+        for th in _APPROACH_TILTS:
+            a = np.array([out[0] * np.sin(th), out[1] * np.sin(th), -np.cos(th)])
+            if ik_reachable(self.raw, p, a):
+                return a
+        return None
+
+    def _approach_vec(self):
+        if isinstance(self._approach, str):
+            return -self._nut_normal()
+        return np.array([0.0, 0.0, -1.0]) if self._approach is None else self._approach
+
+    def _clearance(self, g, peg):
+        p, bar = self._box_grasp(g)
+        if p[2] + _HAND_BOTTOM_DZ > _PEG_TOP_Z + _HAND_PEG_MARGIN:
+            return np.inf  # 손 몸통이 peg 윗면보다 높다
+        return hand_peg_gap(p[:2], bar + _HALF_PI, peg)
+
+    def _drop_spot(self, s):
+        to_base = self.raw.robots[0].base_pos[:2] - s["peg"][:2]
+        return s["peg"][:2] + to_base / np.linalg.norm(to_base) * _DROP_FROM_PEG
+
+    def _grasp_R(self, s):
+        """regrasp: 접근 축 a, 손가락 축 = a × 박스 막대(막대를 가로질러 쥔다). 180° 대칭 중 지금 손에 가까운 쪽."""
+        a = self._approach_vec()
+        g = self._grasp_gid
+        bar = self.raw.sim.data.geom_xmat[g].reshape(3, 3)[:, int(np.argmax(self.raw.sim.model.geom_size[g]))]
+        f = np.cross(a, bar)
+        if np.linalg.norm(f) < 1e-6:
+            f = s["R"][:, 0]
+        f = f / np.linalg.norm(f)
+        if f @ s["R"][:, 0] < 0:
+            f = -f
+        return np.column_stack([f, np.cross(a, f), a])
 
     def _move(self, cur, target):
         if self.profile is not None:
@@ -291,6 +439,13 @@ class SquareAssemblyOracle:
 
     def _grasp_target(self, s):
         """(잡을 점, 손가락 축 yaw). avoid_peg가 아니면 기존대로 손잡이 site + 핸들 방향에 수직."""
+        if self.regrasp:
+            if self._mode is None:
+                self._mode, self._grasp_gid = self._plan(s)
+            if self._mode == "infeasible":
+                return s["nut"], 0.0
+            p, bar = self._box_grasp(self._grasp_gid)
+            return p, bar + _HALF_PI
         if self.avoid_peg:
             if self._grasp_gid is None:
                 self._grasp_gid = self._pick_grasp(s)
@@ -339,6 +494,8 @@ class SquareAssemblyOracle:
         그 상태로 내려가면 손가락이 핸들을 비껴 지나가 빈손으로 닫힌다(2026-09-17 실측,
         무작위 액션 60스텝으로 흐트러뜨린 20개 시드: yaw만 제어 7/20 -> 자세 전체 제어 20/20).
         """
+        if self.regrasp and self._mode in ("direct", "pull"):
+            return rot_delta_to(s["R"], self._grasp_R(s), self.rot_cap)
         finger = self._grasp_target(s)[1] if self.avoid_peg else np.arctan2(*(s["handle"] - s["nut"])[[1, 0]]) + _HALF_PI
         cur_angle = yaw_of(s["R"])
         # 손가락 축은 180° 대칭이라 뒤집힌 해 중 가까운 쪽을 목표로 잡는다.
@@ -382,6 +539,17 @@ class SquareAssemblyOracle:
             # 남는 후보가 모두 바깥(베이스 방향에서 120° 넘게)이면 맞추지 않는다(기존 오라클처럼 돌리지 않고 꽂는다) — 바깥 후보로 돌리면 팔이
             # 닿지 않아 실패했다(개입 시작 상태 5/135, 기존 오라클은 이 5개 성공, 2026-12-02)
             self._peg_yaw = best if best is not None and toward(best) > -0.5 else np.nan
+        if self.regrasp and self._level:
+            # 쥔 자세가 기울었어도(기운 손잡이·기울인 접근) 너트를 수평 + 핸들 방향 목표로: 그리퍼 목표 = 너트 목표 · (너트→그리퍼 상대 자세)
+            Rn = self._nut_R()
+            h = Rn.T @ (s["handle"] - s["nut"])
+            yaw_t = nut_yaw if np.isnan(self._peg_yaw) else self._peg_yaw
+            psi = yaw_t - np.arctan2(h[1], h[0])
+            Rt = np.array([[np.cos(psi), -np.sin(psi), 0], [np.sin(psi), np.cos(psi), 0], [0, 0, 1.0]])
+            if Rn[2, 2] < 0:  # 너트가 뒤집혀 쥐였으면 뒤집힌 수평으로
+                Rt = Rt @ np.diag([1.0, -1.0, -1.0])
+            delta, ang = rot_delta_to(s["R"], Rt @ Rn.T @ s["R"], _CARRY_ROT_CAP)
+            return delta, ang
         if np.isnan(self._peg_yaw):
             return np.zeros(3), 0.0
         err = (self._peg_yaw - nut_yaw + np.pi) % (2 * np.pi) - np.pi
@@ -398,7 +566,13 @@ class SquareAssemblyOracle:
 
         if self.phase == "release" and self.keep_grasp and self.attempts == 0 and self._t == 1 and self._holding():
             self._go("lift")  # 넘겨받은 첫 스텝에 이미 쥐고 있다 → 놓지 않는다
+            if self.regrasp:  # 손잡이면 그대로 꽂고, 몸통이면 끌어오기로 쓴 뒤 손잡이를 다시 잡는다
+                self._mode = "direct" if self._holding([_HANDLE_GEOM]) else "pull"
+                self._level = self._nut_normal()[2] < np.cos(np.deg2rad(10))
             action[6] = _GRIPPER_CLOSE
+
+        elif self.phase == "give_up":  # 불가: 너트 어디에도 팔이 닿지 않는다 — 멈춘다
+            pass
 
         elif self.phase == "release":  # 뭘 쥐고 있든 놓고 떨어진 게 안정될 때까지 대기
             if timed_out:
@@ -413,7 +587,13 @@ class SquareAssemblyOracle:
 
         elif self.phase == "align":  # 핸들(avoid_peg면 고른 박스) 바로 위 + yaw 정렬
             tgt = self._grasp_target(s)[0]
+            if self._mode == "infeasible":
+                self.infeasible = True
+                self._go("give_up")
+                return action
             # 팔을 편 채 수직으로 먼저 오르게 하면 팔꿈치가 한계(완전히 편 자세)에 갇혔다(time/demo_24) — 대각선 그대로, 높이만 올린다
+            if self.regrasp:  # 접근 축 반대쪽으로 hover_dz 떨어진 점(수직이면 기존과 같다)
+                tgt = tgt - self._approach_vec() * self.hover_dz - np.array([0, 0, self.hover_dz if b else 0.0])
             z = self._approach_z(s, tgt[:2], tgt[2] + self.hover_dz if b else self.carry_z)
             action[:3] = self._move(s["grip"], [tgt[0], tgt[1], z])
             action[3:6], rot_err = self._rot(s)
@@ -423,17 +603,20 @@ class SquareAssemblyOracle:
 
         elif self.phase == "descend":  # 핸들 높이까지 하강(정렬은 계속 유지)
             tgt = self._grasp_target(s)[0]
-            action[:3] = self._move(s["grip"], [tgt[0], tgt[1], tgt[2] + self.grasp_dz])
+            n = -self._approach_vec() if self.regrasp else np.array([0.0, 0.0, 1.0])
+            action[:3] = self._move(s["grip"], tgt + n * self.grasp_dz)
             action[3:6], _ = self._rot(s)
             # grip site는 손가락 끝보다 ~1.2cm 위라 핸들 높이까지 완전히 내려가진 못한다 —
             # 목표를 못 맞추고 타임아웃을 다 쓰는 걸 막으려고 여유를 두고 끊는다(2026-09-17).
-            if s["grip"][2] - tgt[2] < 0.015 or timed_out:
+            if (s["grip"] - tgt) @ n < 0.015 or timed_out:
                 self._go("grasp")
 
         elif self.phase == "grasp":
             action[6] = _GRIPPER_CLOSE
             if timed_out:
                 self._go("lift")
+                # 손잡이를 쥐고 들면 너트가 무게로 몇 도 처진다 — 그건 두고, 크게 기운 채 쥔 경우만 수평으로 되돌린다
+                self._level = self.regrasp and self._nut_normal()[2] < np.cos(np.deg2rad(10))
 
         elif self.phase == "lift":
             action[:3] = self._move(s["grip"], [s["grip"][0], s["grip"][1], self.carry_z])
@@ -441,16 +624,38 @@ class SquareAssemblyOracle:
             # peg 윗면(0.95)보다 높이 떴다 = 제대로 쥐었다. blend면 확실히 들린(0.9) 뒤 수평 이동을 시작한다 —
             # over_peg도 carry_z로 계속 오르고, peg까지 가는 동안 윗면을 넘는다.
             # 바닥(너트 중심 0.83)에서 2cm 뜬 뒤에만 돌린다 — 닿은 채로 돌리면 너트를 바닥에 끌며 비튼다(2026-12-01 사용자)
-            if self.align_peg and s["nut"][2] > _NUT_LIFTED_Z:
+            if self.align_peg and s["nut"][2] > _NUT_LIFTED_Z and self._mode != "pull":
                 action[3:6], _ = self._rot_to_peg(s)
             # blend: 0.87(4cm)에서 peg 쪽으로 출발. 0.85에서 출발하면 덜 단단히 쥔 시드에서 수평 가속에 너트가 빠졌다(2026-12-01)
-            if s["nut"][2] > (0.87 if b else 0.95):
-                self._go("over_peg")
+            if self._lift_z0 is None:
+                self._lift_z0 = s["nut"][2]
+            # regrasp: 기운 너트는 중심이 이미 0.87보다 높아 쥐지도 않은 채 넘어갔다(time/demo_49·55·60) — 쥐고, 2cm 넘게 들렸을 때만
+            lifted = s["nut"][2] > (0.87 if b else 0.95) and (
+                not self.regrasp or (self._holding() and s["nut"][2] > self._lift_z0 + 0.02))
+            if lifted:
+                self._lift_z0 = None
+                self._go("pull_move" if self._mode == "pull" else "over_peg")
             elif timed_out:  # 못 쥐었거나 놓쳤다 → 처음부터 재시도
+                self._lift_z0 = None
                 self._go("release")
 
-        elif self.phase in ("over_peg", "insert") and s["nut"][2] < _NUT_LIFTED_Z - 0.01 and s["grip"][2] > s["nut"][2] + 0.04:
+        elif self.phase in ("over_peg", "insert", "pull_move", "pull_down") and s["nut"][2] < _NUT_LIFTED_Z - 0.01 and s["grip"][2] > s["nut"][2] + 0.04:
             self._go("release")  # 옮기다 너트를 놓쳤다(바닥에 있고 그리퍼는 위) → 처음부터
+
+        elif self.phase == "pull_move":  # 쥔 채 peg에서 떨어진 자리 위로(너트가 peg 윗면을 넘는 높이)
+            spot = self._drop_spot(s)
+            g = spot + (s["grip"][:2] - s["nut"][:2])
+            action[:3] = self._move(s["grip"], [g[0], g[1], s["grip"][2] + (_CARRY_NUT_Z - s["nut"][2])])
+            action[6] = _GRIPPER_CLOSE
+            if np.linalg.norm(s["nut"][:2] - spot) < 0.02 or timed_out:
+                self._go("pull_down")
+
+        elif self.phase == "pull_down":  # 바닥 바로 위까지 내려놓는다(너트 중심 0.83 + 1.5cm)
+            action[:3] = self._move(s["grip"], [s["grip"][0], s["grip"][1], s["grip"][2] + (0.845 - s["nut"][2])])
+            action[6] = _GRIPPER_CLOSE
+            if s["nut"][2] < 0.85 or timed_out:
+                self._pulls += 1
+                self._go("open")
 
         elif self.phase == "over_peg":
             target_xy = self._drop_target_xy(s, clear=b)
@@ -461,7 +666,7 @@ class SquareAssemblyOracle:
             yaw_ok = True
             if self.align_peg:
                 action[3:6], yaw_err = self._rot_to_peg(s)
-                yaw_ok = yaw_err < 0.05
+                yaw_ok = yaw_err < (0.1 if self._level else 0.05)  # _level이면 기울기까지 포함한 전체 각
             if (np.linalg.norm(s["nut"][:2] - s["peg"][:2]) < (0.01 if b else 0.005) and yaw_ok) or timed_out:
                 self._go("insert")
 
