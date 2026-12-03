@@ -101,6 +101,10 @@ class DiffusionTrainer:
                 stats = compute_minmax_stats_zarr(cfg.task.zarr_path, lowdim_keys)
             else:
                 stats = compute_minmax_stats(cfg.task.hdf5_path, lowdim_keys)
+                if cfg.task.get("relative_action", False):  # 액션 통계는 상대 궤적(10차원)으로 다시 잰다
+                    from square_assembly.utils.relative_action import compute_relative_action_stats, controller_scale
+                    stats["action"] = compute_relative_action_stats(cfg.task.hdf5_path, cfg.policy.pred_horizon,
+                                                                    controller_scale(cfg.task))
         # stage(카테고리 인덱스, task.num_stages 있을 때만)는 lowdim_keys가 아니라 별도
         # obs_key로 들어와서(task_obs_keys 참고) 위 stats엔 없음 — ZarrSequenceDataset이
         # rgb 아닌 모든 obs_key를 일괄 normalize_obs에 넘기므로, 최소/최대를 trivial하게
@@ -218,6 +222,7 @@ class DiffusionTrainer:
                 hdf5_cache_mode=cache_mode,
                 extra_keys=extra_keys,
                 filter_key=cfg.task.get("filter_key", None),
+                relative_action_scale=self._relative_scale(cfg.task),
             )
         # system=apo면 균등 셔플 대신 APO 원문의 50/25/25(정상/개입/사전개입) balanced
         # sampling을 쓴다(2026-07-27 발견 - 이 배선이 없으면 개입 비율이 낮은 라운드
@@ -327,6 +332,13 @@ class DiffusionTrainer:
         import numpy as np
         s = self._stage_tracker.step(obs_raw)
         return stage_onehot(np.array([s]), num=num_stages_for_task(self.task_cfg.name))[0]
+
+    @staticmethod
+    def _relative_scale(task_cfg):
+        if not task_cfg.get("relative_action", False):
+            return None
+        from square_assembly.utils.relative_action import controller_scale
+        return controller_scale(task_cfg)
 
     def resume_start_epoch(self):
         resume_state = load_resume_state(self.cfg.output_dir, self.device)

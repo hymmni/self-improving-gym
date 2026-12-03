@@ -100,12 +100,25 @@ class AbsRot6dActionEnv:
     7차원 액션(사람·0 액션)은 그대로 통과. 실제로 넣은 7차원 액션은 last_action(수집기가 기록한다).
     """
 
-    def __init__(self, env):
+    def __init__(self, env, obs_frame=False):
+        # obs_frame=True(상대 궤적 정책, 2026-12-04): 목표 회전이 관측 robot0_eef_quat 프레임 기준이다. 이 프레임은
+        # 컨트롤러 ref_ori와 고정 각도(손목 z축 90°)만큼 달라서, 회전 delta를 지금 관측 자세 기준으로 계산해야
+        # 기록 delta와 같아진다(R(d)·R_obs·R_obsᵀ = R(d)). 위치는 둘이 같은 점(grip site)이라 그대로.
         self._env = env
+        self.obs_frame = obs_frame
         self.last_action = None
+        self._last_obs = None
 
     def __getattr__(self, name):
         return getattr(self._env, name)
+
+    def reset(self, *args, **kwargs):
+        self._last_obs = self._env.reset(*args, **kwargs)
+        return self._last_obs
+
+    def reset_to(self, *args, **kwargs):
+        self._last_obs = self._env.reset_to(*args, **kwargs)
+        return self._last_obs
 
     def step(self, action):
         from scipy.spatial.transform import Rotation
@@ -115,11 +128,14 @@ class AbsRot6dActionEnv:
             ctrl = self._env.env.robots[0].part_controllers["right"]
             ctrl.update(force=True)
             scale = np.abs(ctrl.output_max - ctrl.output_min) / np.abs(ctrl.input_max - ctrl.input_min)
-            drot = Rotation.from_matrix(rot6d_to_matrix(action[3:9]) @ ctrl.ref_ori_mat.T).as_rotvec()
+            cur = Rotation.from_quat(self._last_obs["robot0_eef_quat"]).as_matrix() if self.obs_frame else ctrl.ref_ori_mat
+            drot = Rotation.from_matrix(rot6d_to_matrix(action[3:9]) @ cur.T).as_rotvec()
             delta = np.concatenate([action[:3] - ctrl.ref_pos, drot]) / scale
             action = np.concatenate([np.clip(delta, -1.0, 1.0), action[9:]])
         self.last_action = action.astype(np.float32)
-        return self._env.step(action)
+        out = self._env.step(action)
+        self._last_obs = out[0]
+        return out
 
 
 def make_image_env(env_name, robots, lowdim_keys, rgb_keys, camera_names, image_size=84, gripper_types=None, env_kwargs=None):
