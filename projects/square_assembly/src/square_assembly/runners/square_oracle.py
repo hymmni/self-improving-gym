@@ -66,6 +66,7 @@ _ARRIVE_TOL = 0.03          # 정렬·하강이 시간 초과로 끝났을 때 �
 # 목표 자세의 관절 여유 40°). 목표 관절각까지 관절 공간에서 보간하고 그 순기구학 손끝 자세를 OSC 목표로 준다
 _JOINT_STEP = 0.025         # rad/step, 관절 공간 기준점 최대 이동
 _JOINT_ALIGN_TIMEOUT = 150
+_OVERDUE_X = 3  # 움직이는 중이면 align·descend 시간 한도를 이 배수까지 늘린다
 
 # 각 페이즈의 스텝 상한 — 조건을 못 맞춰도 여기서 다음(또는 재시도)으로 넘어간다.
 _TIMEOUT = {
@@ -426,6 +427,12 @@ class SquareAssemblyOracle:
             self._jq, self._t = False, 0
         return True
 
+    def _overdue(self, timed_out, grip):
+        """시간 초과라도 손끝이 아직 움직이고 있으면(먼 곳에서 출발) 한도의 _OVERDUE_X배까지 기다린다(time/demo_10: 60cm 떨어진
+        채 80스텝에 끊겨 멀쩡한 수직 접근이 막혔다)."""
+        moving = self._last_grip is not None and np.linalg.norm(grip - self._last_grip) > 0.002
+        return timed_out and not (moving and self._t < _OVERDUE_X * _TIMEOUT[self.phase])
+
     def _stuck(self, timed_out, err):
         """정렬·하강 중 팔이 관절 한계에 붙어 멈췄거나, 시간 초과인데 목표에서 _ARRIVE_TOL 넘게 떨어져 있으면
         이 접근을 포기하고 다시 판정한다(True). 예전엔 시간 초과면 그 자리에서 쥐어 허공을 잡았다."""
@@ -457,8 +464,9 @@ class SquareAssemblyOracle:
         appr = {g: self._approach_for(g, normal=(g == handle and np.deg2rad(5) < tilt <= _TILT_DIRECT_MAX)) for g in gids}
         reach = [g for g in gids if appr[g] is not None]
         if not reach:
-            # 불가는 오라클이 너트를 아직 쥐거나 옮기지 않았을 때만 — 그 뒤에 안 닿게 된 건 오라클 실패로 남긴다
-            return ("infeasible" if self._pulls == 0 and not self._ever_held else "give_up"), None
+            # 불가는 오라클이 너트를 아직 쥐거나 옮기지 않았고 역기구학상 처음부터 아무 접근도 안 닿을 때만. 가 보다 막힌 것(_blocked)은
+            # 실패로 센다 — 실제로 갈 수 있는 상태가 불가로 빠져 성공률에서 숨는 걸 막는다(time/demo_43·70)
+            return ("infeasible" if self._pulls == 0 and not self._ever_held and not self._blocked else "give_up"), None
         peg = np.vstack(s["peg_boxes"])
         clear = lambda g: self._clearance(g, peg)
         pick = lambda mode, g: (self.__setattr__("_approach", appr[g]), (mode, g))[1]
@@ -716,6 +724,8 @@ class SquareAssemblyOracle:
             action[:3] = self._move(s["grip"], [tgt[0], tgt[1], z])
             action[3:6], rot_err = self._rot(s)
             xy_err = np.linalg.norm(s["grip"][:2] - tgt[:2])
+            if self.regrasp:
+                timed_out = self._overdue(timed_out, s["grip"])
             if self.regrasp and self._stuck(timed_out, xy_err):
                 return action
             if (xy_err < (0.015 if b else 0.005) and rot_err < (0.1 if b else 0.05)) or timed_out:
@@ -728,6 +738,8 @@ class SquareAssemblyOracle:
             action[3:6], _ = self._rot(s)
             # grip site는 손가락 끝보다 ~1.2cm 위라 핸들 높이까지 완전히 내려가진 못한다 —
             # 목표를 못 맞추고 타임아웃을 다 쓰는 걸 막으려고 여유를 두고 끊는다(2026-09-17).
+            if self.regrasp:
+                timed_out = self._overdue(timed_out, s["grip"])
             if self.regrasp and self._stuck(timed_out, float(np.linalg.norm(s["grip"] - (tgt + n * self.grasp_dz)))):
                 return action
             if (s["grip"] - tgt) @ n < 0.015 or timed_out:
