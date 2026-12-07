@@ -70,5 +70,9 @@ def compute_relative_action_stats(hdf5_path, pred_horizon, scale):
 
 def controller_scale(task_cfg):
     """task.env_kwargs의 OSC output_max(위치 3, 회전 3) — delta 1.0이 몇 m/rad인지."""
+    from square_assembly.envs.robomimic.factory import IK_ACTION_SCALE
+
     ctrl = task_cfg.env_kwargs.controller_configs.body_parts.right
+    if ctrl.type == "JOINT_POSITION":   # IKActionEnv — 액션은 OSC와 같은 뜻의 손끝 delta
+        return IK_ACTION_SCALE.copy()
     return np.abs(np.asarray(ctrl.output_max, dtype=np.float64)) / np.abs(np.asarray(ctrl.input_max, dtype=np.float64))

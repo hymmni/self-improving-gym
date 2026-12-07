@@ -58,6 +58,8 @@ def main():
                     help="이 체크포인트의 task 설정(env·카메라·obs 키)을 그대로 쓴다 — 사람 시연 정책과 같은 env")
     ap.add_argument("--max-steps", type=int, default=900)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--ik-kp", type=float, default=None,
+                    help="주면 팔 제어기를 관절 위치(이 kp) + IK(IKActionEnv, UMI 방식)로 바꾼다. 액션 형식은 그대로")
     args = ap.parse_args()
 
     from square_assembly.scripts.collect_square_scripted_intervention import wait_for_renderer, write_episode
@@ -67,13 +69,24 @@ def main():
     if os.path.exists(args.out):
         raise FileExistsError(f"{args.out}가 이미 있다 — 다른 --out을 쓴다")
     task = load_run_config(args.task_from).task
+    if args.ik_kp is not None:
+        from omegaconf import OmegaConf
+
+        from square_assembly.envs.robomimic.factory import ik_controller_config
+
+        OmegaConf.set_struct(task, False)
+        ek = OmegaConf.to_container(task.env_kwargs, resolve=True)
+        ek["controller_configs"]["body_parts"]["right"] = ik_controller_config(args.ik_kp)
+        task.env_kwargs = ek
     obs_keys, rgb_keys = task_obs_keys(task), list(task.rgb_keys)
     env = wait_for_renderer(lambda: make_eval_env(task), rgb_keys[0], 84)
     np.random.seed(args.seed)   # robosuite 초기 배치는 전역 난수를 쓴다
     tries, log = 0, []
     with h5py.File(args.out, "w") as f:
         grp = f.create_group("data")
-        grp.attrs["env_args"] = json.dumps(env.serialize(), indent=4)
+        env_args = env.serialize()
+        env_args["env_kwargs"].setdefault("control_freq", 20)   # robosuite 기본값 — 사람 시연 파일엔 적혀 있다
+        grp.attrs["env_args"] = json.dumps(env_args, indent=4)
         total = 0
         while len(grp) < args.episodes:
             ep, why = run_episode(env, args.max_steps, obs_keys, rgb_keys)

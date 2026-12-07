@@ -90,6 +90,79 @@ def rot6d_to_matrix(d6):
     return np.stack([b1, b2, np.cross(b1, b2)])
 
 
+IK_ACTION_SCALE = np.array([0.05, 0.05, 0.05, 0.5, 0.5, 0.5])  # OSC_POSE output_max와 같은 뜻(액션 1.0 = 5cm, 0.5rad)
+
+
+def is_ik_controller(controller_configs):
+    """env_kwargs.controller_configs가 IKActionEnv용(관절 위치, 절대 입력)인가."""
+    right = ((controller_configs or {}).get("body_parts") or {}).get("right") or {}
+    return right.get("type") == "JOINT_POSITION" and right.get("input_type") == "absolute"
+
+
+def ik_controller_config(kp=300.0):
+    """IKActionEnv용 팔 제어기 설정(robosuite BASIC composite의 right 파트): 관절 위치, 절대 입력, 임계 감쇠.
+    kp 300(kp_limits 상한): 오라클 5회에서 한 스텝 추종 오차 평균 10mm(kp 150은 13mm, OSC 14mm), 5/5 성공(2026-12-08)."""
+    return {"type": "JOINT_POSITION", "input_type": "absolute", "input_max": 1, "input_min": -1, "output_max": 0.05,
+            "output_min": -0.05, "kp": kp, "damping_ratio": 1, "impedance_mode": "fixed", "kp_limits": [0, 300],
+            "damping_ratio_limits": [0, 10], "qpos_limits": None, "interpolation": None, "ramp_ratio": 0.2,
+            "gripper": {"type": "GRIP"}}
+
+
+class IKActionEnv:
+    """OSC delta와 같은 뜻의 7차원 손끝 액션을 IK로 관절 목표로 바꿔 관절 위치 제어기(절대 입력)에 넘긴다(2026-12-08).
+
+    목표 = 지금 grip site 위치 + IK_ACTION_SCALE[:3]·a[:3], 회전 R(IK_ACTION_SCALE[3:]·a[3:6])·지금 회전 — OSC_POSE
+    (goal_update_mode="achieved", world 기준)와 같은 식이라 오라클·텔레옵·데이터 형식·상대 궤적 변환을 그대로 쓴다. 다른 점은
+    따라가는 방식: OSC는 손끝 임피던스(kp 150)라 목표의 1/4쯤만 가고 남는 1자유도(팔 모양)는 약한 영공간으로 흘렀다. 여기서는
+    지금 관절각에서 출발한 감쇠 최소제곱 IK(관절 한계 _MARGIN 안)가 관절 목표를 정하고, 관절 PD가 그 관절각을 따라간다 — UMI가
+    실제 로봇에서 쓰는 방식(손끝 목표 → IK → 관절 위치 제어)과 같다. 지금 자세에서 풀므로 팔 모양은 이어진다.
+    """
+
+    _MARGIN = 0.02   # rad — 관절 한계에서 이만큼 안쪽
+    _ITERS = 50
+
+    def __init__(self, env):
+        self._env = env
+        self.action_scale = IK_ACTION_SCALE
+        self._d = None
+
+    def __getattr__(self, name):
+        return getattr(self._env, name)
+
+    @property
+    def action_dimension(self):
+        return 7
+
+    def joint_target(self, action):
+        """7차원 손끝 액션 → 팔 관절 목표(7). sim 복사본에서 풀어 실제 sim은 건드리지 않는다."""
+        import mujoco
+        from scipy.spatial.transform import Rotation
+
+        from square_assembly.runners.square_oracle import _ik_solve
+
+        raw = self._env.env
+        m, d0 = raw.sim.model._model, raw.sim.data._data
+        robot = raw.robots[0]
+        site = robot.eef_site_id[robot.arms[0]]
+        qi, vi = np.asarray(robot._ref_joint_pos_indexes), np.asarray(robot._ref_joint_vel_indexes)
+        lo, hi = m.jnt_range[np.asarray(robot._ref_joint_indexes)].T
+        if self._d is None or self._d.model is not m:
+            self._d = mujoco.MjData(m)
+        d = self._d
+        a = np.asarray(action, dtype=np.float64)
+        p = d0.site_xpos[site] + self.action_scale[:3] * a[:3]
+        R = Rotation.from_rotvec(self.action_scale[3:] * a[3:6]).as_matrix() @ d0.site_xmat[site].reshape(3, 3)
+        d.qpos[:] = d0.qpos
+        d.qpos[qi] = np.clip(d0.qpos[qi], lo + self._MARGIN, hi - self._MARGIN)
+        _ik_solve(m, d, site, qi, vi, lo + self._MARGIN, hi - self._MARGIN, p, None, np.zeros((3, m.nv)), np.zeros((3, m.nv)),
+                  self._ITERS, 5e-4, R_target=R, rot_tol=2e-3)
+        return d.qpos[qi].copy()
+
+    def step(self, action):
+        action = np.asarray(action, dtype=np.float64)
+        return self._env.step(np.concatenate([self.joint_target(action), action[6:]]))
+
+
 class AbsRot6dActionEnv:
     """정책 액션(월드 절대 목표 pos3 + rot6d + gripper1, DP 규약)을 지금 손끝 자세 기준 OSC delta 액션으로 바꿔 넘긴다.
 
@@ -127,7 +200,9 @@ class AbsRot6dActionEnv:
         if action.shape[-1] == 10:
             ctrl = self._env.env.robots[0].part_controllers["right"]
             ctrl.update(force=True)
-            scale = np.abs(ctrl.output_max - ctrl.output_min) / np.abs(ctrl.input_max - ctrl.input_min)
+            scale = getattr(self._env, "action_scale", None)   # IKActionEnv: 손끝 액션 스케일(관절 제어기 값이 아니다)
+            if scale is None:
+                scale = np.abs(ctrl.output_max - ctrl.output_min) / np.abs(ctrl.input_max - ctrl.input_min)
             cur = Rotation.from_quat(self._last_obs["robot0_eef_quat"]).as_matrix() if self.obs_frame else ctrl.ref_ori_mat
             drot = Rotation.from_matrix(rot6d_to_matrix(action[3:9]) @ cur.T).as_rotvec()
             delta = np.concatenate([action[:3] - ctrl.ref_pos, drot]) / scale
