@@ -626,6 +626,9 @@ def run(base_ckpt, episodes, max_steps, out, camera, trigger_key, quit_key,
                     recover_render()
                     print("  같은 에피소드 번호로 다시 수집", flush=True)
                     continue
+                if getattr(getattr(interv, "oracle", None), "glitch", False):
+                    print(f"  !! 오라클이 물리 엔진 끼임을 감지(연 손가락에 너트가 걸림) — 버리고 같은 에피소드 번호로 다시 수집", flush=True)
+                    continue
                 if getattr(interv, "redo_requested", False):
                     redo_state, T_old, was_success = drop_episode(data_grp, last_saved[0])
                     outcomes["success" if was_success else "fail"] -= 1
