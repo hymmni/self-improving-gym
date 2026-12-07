@@ -69,6 +69,14 @@ _JOINT_ALIGN_TIMEOUT = 150
 _OVERDUE_X = 3  # 움직이는 중이면 align·descend 시간 한도를 이 배수까지 늘린다
 
 # 각 페이즈의 스텝 상한 — 조건을 못 맞춰도 여기서 다음(또는 재시도)으로 넘어간다.
+_PLAN_MARGIN = 0.15  # rad — 계획한 관절각은 한계에서 이만큼 안쪽(실제 OSC 추종 오차 여유)
+_PLAN_STARTS = 6     # 다중 시작 IK의 무작위 시작 자세 수(고정 시드)
+_PLAN_GRASP_BACKS = (0.009, 0.015)  # 계획 파지: 박스 중심 앞 0.9cm에서 멈춘다. 1.5cm(기존 descend 문턱)에 천천히 도착하면 패드가 손잡이 윗부분만
+                          # 스치고 빈손으로 닫혔다 — 성공한 파지는 0.6~1.1cm(time/demo_43, 2026-12-08). 0.9cm에서 손가락이 테이블에 닿으면
+                          # 1.5cm로 — 팔 끝의 평평한 너트(time/demo_84)는 1.5cm에서만 충돌 없는 해가 있었다
+_PLAN_TILTS = np.deg2rad([0, 10, 20, 30, 40, 50, 60])
+_PLAN_AZ = np.deg2rad(np.arange(0, 360, 45))
+
 _TIMEOUT = {
     "release": 10, "clear": 40, "align": 80, "descend": 60, "grasp": 10,
     "lift": 40, "over_peg": 80, "insert": 60, "open": 5, "retreat": 15,
@@ -212,6 +220,72 @@ def _ik_solve(m, d, site, qi, vi, lo, hi, target, a, jp, jr, iters, tol, R_targe
     return False
 
 
+def _robot_geom(m, g):
+    n = m.body(m.geom_bodyid[g]).name
+    return n.startswith("robot0_") or n.startswith("gripper0_")
+
+
+def _hits(m, d, ignore):
+    """팔·그리퍼 geom이 그 밖의 geom(테이블, peg, 너트 — ignore 빼고)과 닿아 있나."""
+    for c in d.contact[:d.ncon]:
+        ra, rb = _robot_geom(m, c.geom1), _robot_geom(m, c.geom2)
+        if ra != rb and (c.geom2 if ra else c.geom1) not in ignore:
+            return True
+    return False
+
+
+def plan_grasp(raw, gid, approaches, grasp_R, hover_dz, hover_up=0.0, margin=_PLAN_MARGIN, n_starts=_PLAN_STARTS):
+    """박스 gid를 접근 축 approaches(차례대로) 중 하나로 쥐는, 충돌 없는 팔 관절각을 찾는다(sim 복사본).
+
+    접근 축마다 손가락 부호 두 개 × 시작 자세(지금, 로봇 기본, 고정 시드 무작위 n_starts개)로 관절 한계 안 IK를 풀고,
+    손가락을 연 채 파지 자세(박스 중심 앞 _PLAN_GRASP_BACKS 중 먼저 되는 거리)와 hover 자세(hover_dz 앞) 모두 팔·그리퍼가 박스 밖 물체에 닿지 않는 해만 받는다.
+    한 접근 축에서 해가 나오면 그중 지금 관절각에서 가장 가까운 것(최대 |dq|)을 돌려준다 — (i, R, q_hover, q_grasp, 파지 거리), 없으면 None.
+    가장 덜 기운 접근부터 보므로 손끝 직선 접근과 같은 자세가 되면 그대로 쓴다. 2026-12-08: 실패 상태 43·70번은 손잡이를 충돌 없이
+    쥐는 해가 수백 개 있는데 OSC 영공간이 기본 자세로 당겨 팔꿈치가 한계에 걸렸고, 84번은 손잡이 해가 모두 테이블에 닿았다."""
+    import mujoco
+
+    m, d0 = raw.sim.model._model, raw.sim.data._data
+    robot = raw.robots[0]
+    site, qi, vi = robot.eef_site_id[robot.arms[0]], np.asarray(robot._ref_joint_pos_indexes), np.asarray(robot._ref_joint_vel_indexes)
+    lo, hi = m.jnt_range[np.asarray(robot._ref_joint_indexes)].T
+    gq = np.asarray(robot._ref_gripper_joint_pos_indexes[robot.arms[0]])
+    gr = m.jnt_range[[list(m.jnt_qposadr).index(i) for i in gq]]
+    gopen = np.where(gr[:, 1] > 0, gr[:, 1], gr[:, 0])
+    q_now = d0.qpos[qi].copy()
+    rng = np.random.default_rng(0)
+    starts = [q_now, np.asarray(robot.init_qpos)] + [rng.uniform(lo + 0.1, hi - 0.1) for _ in range(n_starts)]
+    p = d0.geom_xpos[gid].copy()
+    d = mujoco.MjData(m)
+    jp, jr = np.zeros((3, m.nv)), np.zeros((3, m.nv))
+
+    def solve(qs, target, R):
+        d.qpos[:] = d0.qpos
+        d.qpos[qi], d.qpos[gq] = qs, gopen
+        return _ik_solve(m, d, site, qi, vi, lo + margin, hi - margin, target, None, jp, jr, 200, 0.005, R_target=R)
+
+    for i, a in enumerate(approaches):
+      for back in _PLAN_GRASP_BACKS:
+        sols = []
+        for R in grasp_R(a):
+            for qs in starts:
+                if not solve(qs, p - a * back, R):
+                    continue
+                mujoco.mj_forward(m, d)
+                if _hits(m, d, {gid}):
+                    continue
+                qg = d.qpos[qi].copy()
+                if not solve(qg, p - a * hover_dz + np.array([0.0, 0.0, hover_up]), R):
+                    continue
+                mujoco.mj_forward(m, d)
+                if _hits(m, d, set()):
+                    continue
+                sols.append((float(np.abs(qg - q_now).max()), R, d.qpos[qi].copy(), qg))
+        if sols:
+            _, R, qh, qg = min(sols, key=lambda x: x[0])
+            return i, R, qh, qg, back
+    return None
+
+
 def _circle(center, r, n=24):
     a = np.linspace(0, 2 * np.pi, n, endpoint=False)
     return np.stack([center[0] + r * np.cos(a), center[1] + r * np.sin(a)], axis=1)
@@ -320,11 +394,15 @@ class SquareAssemblyOracle:
             _TILT_DIRECT_MAX 이하면 한 번에(direct, 기울기에 맞춘 자세로), 아니면 닿는 곳을 쥐고 peg에서 떨어진 곳으로 끌어와
             내려놓은 뒤 다시 판정(pull, 최대 _MAX_PULLS번), 너트 어디에도 팔이 닿지 않으면 불가(infeasible=True, 멈춘다).
             avoid_peg를 포함한다.
+        plan_grasp (bool): regrasp에서 기존 접근이 막혔거나(_blocked) 기존 IK 판정으로 안 닿는 박스는 충돌 검사한 다중 시작 IK
+            (plan_grasp)로 접근 자세를 정하고, 그 관절 해로 관절 공간 접근한다. 처음부터 쓰면 135개 중 7개가 새로 실패했다 — OSC 영공간이
+            약해 계획한 팔 모양(팔꿈치 굽힘)을 못 지키고 편 자세로 가 한계에 걸렸다(2026-12-08). 그래서 막혔을 때의 대안으로만 쓴다. 접근하는 동안 OSC 영공간 목표(initial_joint)를 관절 기준점·파지 관절각으로 바꿔 팔 모양을 계획대로
+            유지하고, 들어 올리거나 다시 판정할 때 원래 값으로 되돌린다. 행동은 그대로 손끝 명령이다.
     """
 
     def __init__(self, env, carry_z=1.02, grasp_dz=0.004, insert_z=0.85, retreat_z=1.06,
                  pos_cap=0.5, rot_cap=0.4, profile=None, blend=False,
-                 align_peg=False, hover_dz=0.06, keep_grasp=False, avoid_peg=False, regrasp=False, joint_align=False):
+                 align_peg=False, hover_dz=0.06, keep_grasp=False, avoid_peg=False, regrasp=False, joint_align=False, plan_grasp=False):
         self.raw = getattr(env, "env", env)
         self.carry_z = carry_z
         self.grasp_dz = grasp_dz
@@ -339,7 +417,13 @@ class SquareAssemblyOracle:
         self.keep_grasp = keep_grasp
         self.avoid_peg = avoid_peg or regrasp
         self.regrasp = regrasp
+        self.plan = plan_grasp and regrasp
         self.joint_align = joint_align
+        self._plan_sol = {}  # plan: 박스 geom → (그리퍼 자세 R, hover 관절각, 파지 관절각, 파지 거리)
+        if self.plan:
+            rb = self.raw.robots[0]
+            self._ctrl = rb.part_controllers[rb.arms[0]]
+            self._ctrl_q0 = np.array(self._ctrl.initial_joint, dtype=float)
         self.infeasible = False
         self._mode = None  # regrasp: "direct" | "pull" — release마다 다시 판정
         self._lift_z0 = None  # regrasp: 들기 시작할 때 너트 높이
@@ -351,6 +435,8 @@ class SquareAssemblyOracle:
         self._ever_held = False  # regrasp: 오라클이 너트를 한 번이라도 들었나(불가 판정은 그 전까지만)
         self._stuck_n = 0
         self._last_grip = None
+        self.glitch = False  # 물리 엔진 이상(연 손가락에 너트가 걸려 따라 올라옴) — 수집은 이 에피소드를 버리고 다시 돈다
+        self._prev_nut = None
         self._jq = self._jsp = None  # 관절 공간 접근: 목표 관절각(못 풀면 False), 관절 기준점
         self._grasp_gid = None  # avoid_peg: 잡을 너트 박스 geom(손잡이 또는 고리 벽). release마다 다시 고른다
         self._sp = self._sv = None  # 프로파일 기준점 위치·속도(m, m/step)
@@ -363,6 +449,7 @@ class SquareAssemblyOracle:
         self._sp = self._sv = None
         self.attempts = 0
         self.infeasible = False
+        self.glitch = False
         self._pulls = 0
         self._blocked = set()
         self._ever_held = False
@@ -374,11 +461,15 @@ class SquareAssemblyOracle:
             self._grasp_gid = None
             self._mode = None
             self._approach = None
+            self._plan_sol = {}
+        if phase in ("release", "lift", "give_up") and self.plan:
+            self._ctrl.initial_joint = self._ctrl_q0.copy()  # 계획한 팔 모양은 접근·파지 동안만
         self.phase = phase
         self._t = 0
         self._stuck_n = 0
         self._last_grip = None
         self._jq = self._jsp = None
+        self._clear_nut_z = None
 
     def _state(self):
         return read_privileged_state(self.raw)
@@ -405,13 +496,16 @@ class SquareAssemblyOracle:
         """regrasp 정렬을 관절 공간으로: 처음 한 번 hover 자세의 관절각을 풀고, 관절 기준점을 _JOINT_STEP씩 옮기며 그 순기구학
         손끝 자세를 OSC 목표로 준다. 해가 없으면 False(기존 손끝 직선 접근)."""
         if self._jq is None:
-            self._jq = ik_pose(self.raw, hover, self._grasp_R(s), margin=_IK_JOINT_MARGIN)
+            sol = self._plan_sol.get(self._grasp_gid) if self.plan else None
+            self._jq = sol[1] if sol is not None else ik_pose(self.raw, hover, self._grasp_R(s), margin=_IK_JOINT_MARGIN)
             self._jq = False if self._jq is None else self._jq
             rb = self.raw.robots[0]
             self._jsp = self.raw.sim.data.qpos[rb._ref_joint_pos_indexes].copy()
         if self._jq is False:
             return False
         self._jsp = self._jsp + np.clip(self._jq - self._jsp, -_JOINT_STEP, _JOINT_STEP)
+        if self.plan:
+            self._ctrl.initial_joint = self._jsp.copy()
         p, R = fk_site(self.raw, self._jsp)
         if self.profile is not None:  # 손끝 프로파일 기준점은 따라오게 — 하강이 낡은 기준점에서 튀지 않게
             self._sp, self._sv = s["grip"].copy(), np.zeros(3)
@@ -475,7 +569,7 @@ class SquareAssemblyOracle:
         lean = lambda g: tilt if isinstance(appr[g], str) else float(np.arccos(np.clip(-appr[g][2], -1, 1)))
         # 법선 접근은 너트 면과 손가락이 나란해 바닥에 안 걸린다 — 21° 제한은 평평한 너트를 기울여 잡을 때만
         if handle in reach and clear(handle) > _HAND_PEG_MARGIN and tilt <= _TILT_DIRECT_MAX and (
-                isinstance(appr[handle], str) or lean(handle) <= np.deg2rad(21)):
+                isinstance(appr[handle], str) or handle in self._plan_sol or lean(handle) <= np.deg2rad(21)):
             return pick("direct", handle)
         if self._pulls >= _MAX_PULLS:
             return pick("direct", handle) if handle in reach else pick("pull", reach[0])
@@ -489,6 +583,8 @@ class SquareAssemblyOracle:
 
     def _approach_for(self, g, normal=False):
         """박스 g를 잡을 수 있는 접근 축(단위벡터, 물체 쪽). normal이면 너트 법선 반대를 먼저 본다. 안 닿으면 None."""
+        if self.plan and any(b[0] == g for b in self._blocked):
+            return self._approach_plan(g, normal)
         p = self.raw.sim.data.geom_xpos[g]
         # 관절 공간으로 접근하니 기본 자세에서 찾은 다른 팔 모양의 해도 실제로 갈 수 있다
         ik = lambda a: ik_reachable(self.raw, p, a, margin=_IK_JOINT_MARGIN)
@@ -501,7 +597,35 @@ class SquareAssemblyOracle:
             if (g, i) not in self._blocked and ik(a):
                 self._approach_idx[g] = i
                 return a
-        return None
+        return self._approach_plan(g, normal) if self.plan else None
+
+    def _approach_plan(self, g, normal):
+        """plan_grasp로 박스 g의 접근 축을 고른다. 후보: (너트 법선 반대) → 기울기 0°, 그 뒤 기울기 오름차순 × 방위 _PLAN_AZ.
+        실제로 가 보다 막힌 후보(_blocked)는 뺀다."""
+        keys, vecs = [], []
+        if normal:
+            keys.append("normal"); vecs.append(-self._nut_normal())
+        for th in _PLAN_TILTS:
+            for ph in (_PLAN_AZ if th > 0 else [0.0]):
+                keys.append(f"{np.degrees(th):.0f}/{np.degrees(ph):.0f}")
+                vecs.append(np.array([np.sin(th) * np.cos(ph), np.sin(th) * np.sin(ph), -np.cos(th)]))
+        ok = [i for i, k in enumerate(keys) if (g, k) not in self._blocked]
+        bar = self.raw.sim.data.geom_xmat[g].reshape(3, 3)[:, int(np.argmax(self.raw.sim.model.geom_size[g]))]
+
+        def frames(a):
+            f = np.cross(a, bar)
+            if np.linalg.norm(f) < 1e-6:
+                return []
+            f = f / np.linalg.norm(f)
+            return [np.column_stack([v, np.cross(a, v), a]) for v in (f, -f)]
+
+        sol = plan_grasp(self.raw, g, [vecs[i] for i in ok], frames, self.hover_dz, hover_up=self.hover_dz if self.blend else 0.0)
+        if sol is None:
+            return None
+        i = ok[sol[0]]
+        self._approach_idx[g] = keys[i]
+        self._plan_sol[g] = sol[1:]
+        return "normal" if keys[i] == "normal" else vecs[i]
 
     def _approach_vec(self):
         if isinstance(self._approach, str):
@@ -520,6 +644,8 @@ class SquareAssemblyOracle:
 
     def _grasp_R(self, s):
         """regrasp: 접근 축 a, 손가락 축 = a × 박스 막대(막대를 가로질러 쥔다). 180° 대칭 중 지금 손에 가까운 쪽."""
+        if self.plan and self._grasp_gid in self._plan_sol:
+            return self._plan_sol[self._grasp_gid][0]
         a = self._approach_vec()
         g = self._grasp_gid
         bar = self.raw.sim.data.geom_xmat[g].reshape(3, 3)[:, int(np.argmax(self.raw.sim.model.geom_size[g]))]
@@ -681,6 +807,8 @@ class SquareAssemblyOracle:
 
     def __call__(self, step, obs_raw):
         s = self._state()
+        nut_v = 0.0 if self._prev_nut is None else float(np.linalg.norm(s["nut"] - self._prev_nut))  # m/step
+        self._prev_nut = s["nut"].copy()
         action = np.zeros(7, dtype=np.float32)
         action[6] = _GRIPPER_OPEN
         self._t += 1
@@ -704,9 +832,19 @@ class SquareAssemblyOracle:
                 self._go("clear")
 
         elif self.phase == "clear":  # 물체 위에서 벗어나 안전 높이로
+            if self._clear_nut_z is None:
+                self._clear_nut_z = s["nut"][2]
+            # 손가락을 고리 안에 넣은 채 넘겨받으면 손을 열어도(쥐지 않아도) 너트가 손을 따라 올라오고, 닫아도 빠지지 않았다 —
+            # 물리 엔진의 끼임으로 보고 멈춘다(glitch). 예전엔 그 너트를 쫓아 1.7m까지 올라갔다(time/demo_43, 2026-12-08)
+            if self.regrasp and s["nut"][2] > self._clear_nut_z + 0.02 and not self._holding():
+                self.glitch = True
+                self._go("give_up")
+                return action
             action[:3] = self._move(s["grip"], [s["grip"][0], s["grip"][1], self.carry_z])
             # blend: 너트보다 확실히 위면 충분하다 — 나머지 높이는 align이 대각선으로 맞춘다
-            if (s["grip"][2] > s["nut"][2] + self.hover_dz if b else s["grip"][2] > self.carry_z - 0.01) or timed_out:
+            # regrasp: 너트가 아직 움직이면(떨어지는 중) 기다린다 — 매달린 너트 위치로 계획했다가 떨어져 빗나갔다(time/demo_43)
+            settled = not self.regrasp or nut_v < 0.001
+            if ((s["grip"][2] > s["nut"][2] + self.hover_dz if b else s["grip"][2] > self.carry_z - 0.01) and settled) or timed_out:
                 self._go("align")
 
         elif self.phase == "align":  # 핸들(avoid_peg면 고른 박스) 바로 위 + yaw 정렬
@@ -718,7 +856,7 @@ class SquareAssemblyOracle:
             # 팔을 편 채 수직으로 먼저 오르게 하면 팔꿈치가 한계(완전히 편 자세)에 갇혔다(time/demo_24) — 대각선 그대로, 높이만 올린다
             if self.regrasp:  # 접근 축 반대쪽으로 hover_dz 떨어진 점(수직이면 기존과 같다)
                 tgt = tgt - self._approach_vec() * self.hover_dz - np.array([0, 0, self.hover_dz if b else 0.0])
-                if self.joint_align and self._align_joint(s, tgt, action):
+                if (self.joint_align or self._grasp_gid in self._plan_sol) and self._align_joint(s, tgt, action):
                     return action
             z = self._approach_z(s, tgt[:2], tgt[2] + self.hover_dz if b else self.carry_z)
             action[:3] = self._move(s["grip"], [tgt[0], tgt[1], z])
@@ -734,6 +872,8 @@ class SquareAssemblyOracle:
         elif self.phase == "descend":  # 핸들 높이까지 하강(정렬은 계속 유지)
             tgt = self._grasp_target(s)[0]
             n = -self._approach_vec() if self.regrasp else np.array([0.0, 0.0, 1.0])
+            if self.plan and self._grasp_gid in self._plan_sol:
+                self._ctrl.initial_joint = self._plan_sol[self._grasp_gid][2].copy()
             action[:3] = self._move(s["grip"], tgt + n * self.grasp_dz)
             action[3:6], _ = self._rot(s)
             # grip site는 손가락 끝보다 ~1.2cm 위라 핸들 높이까지 완전히 내려가진 못한다 —
@@ -742,7 +882,7 @@ class SquareAssemblyOracle:
                 timed_out = self._overdue(timed_out, s["grip"])
             if self.regrasp and self._stuck(timed_out, float(np.linalg.norm(s["grip"] - (tgt + n * self.grasp_dz)))):
                 return action
-            if (s["grip"] - tgt) @ n < 0.015 or timed_out:
+            if (s["grip"] - tgt) @ n < (self._plan_sol[self._grasp_gid][3] if self._grasp_gid in self._plan_sol else 0.015) or timed_out:
                 self._go("grasp")
 
         elif self.phase == "grasp":
