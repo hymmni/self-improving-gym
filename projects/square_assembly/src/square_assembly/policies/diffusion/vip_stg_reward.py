@@ -79,4 +79,7 @@ def load_stg_reward(ckpt_path, normalizer, **kwargs):
     if ckpt.get("kind") == "rv_mlp":   # RynnValue식 단독 예측기(과거 K장) — rv_stg_reward.py
         from square_assembly.policies.diffusion.rv_stg_reward import RvStgReward
         return RvStgReward(ckpt_path, normalizer, **kwargs)
+    if ckpt.get("kind") == "rv_state":   # 특권 상태 16차원 단독 예측기 — STG 보상 상한
+        from square_assembly.policies.diffusion.rv_stg_reward import StateStgReward
+        return StateStgReward(ckpt_path, normalizer, **kwargs)
     return VipStgReward(ckpt_path, normalizer, **kwargs) if "cache_meta" in ckpt else DstgReward(ckpt_path, **kwargs)

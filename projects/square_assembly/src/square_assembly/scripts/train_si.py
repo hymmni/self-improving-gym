@@ -218,7 +218,10 @@ def collect_episode_si(env, policy, ddpo_fns, dstg_reward, normalizer, obs_keys,
     obs_raw = env.reset()
     obs_history = deque([obs_raw] * obs_horizon, maxlen=obs_horizon)
     if hasattr(dstg_reward, "observe"):   # 긴 이력을 직접 들고 있는 보상(RvStgReward)에 매 프레임을 알린다
-        dstg_reward.reset(); dstg_reward.observe(obs_raw)
+        dstg_reward.reset()
+        if hasattr(dstg_reward, "bind_env"):   # sim 상태를 읽는 보상(StateStgReward) — 첫 observe 전에 묶어 리셋 직후 상태를 읽게 한다
+            dstg_reward.bind_env(env)
+        dstg_reward.observe(obs_raw)
 
     global_conds, xs_list, rewards = [], [], []
     n_env_steps = 0

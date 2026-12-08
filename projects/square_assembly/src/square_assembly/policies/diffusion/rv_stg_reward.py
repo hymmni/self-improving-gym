@@ -75,7 +75,8 @@ class RvStgReward:
             self._cache[i] = np.concatenate([f[n] for f in per_cam]).astype(np.float32)
 
     @torch.no_grad()
-    def d(self, obs=None):
+    def dist(self):
+        """마지막(현재) 프레임의 남은 스텝 분포 (num_bins,)."""
         t = len(self._frames) - 1
         if t < 0:
             raise RuntimeError("observe()로 프레임을 먼저 넣어야 한다")
@@ -84,5 +85,65 @@ class RvStgReward:
         if missing:
             self._encode(missing)
         x = torch.as_tensor(np.stack([self._cache[i] for i in idx]), device=self.device)
-        p = self.head(((x - self.mu) / self.sd)[None])[0, -1].softmax(-1)
-        return (p * self.bins).sum().reshape(1)
+        return self.head(((x - self.mu) / self.sd)[None])[0, -1].softmax(-1)
+
+    def d(self, obs=None):
+        return (self.dist() * self.bins).sum().reshape(1)
+
+
+LOWDIM_KEYS = ["robot0_eef_pos", "robot0_eef_quat", "robot0_gripper_qpos"]   # 캐시 lowdim과 같은 순서
+
+
+def state_feat(lowdim9, sim_state):
+    """손끝 lowdim 9(eef pos·quat·gripper qpos) + 너트 pos·quat(sim_state[10:17]) -> 16차원. (…, 9)·(…, D) 배치도 된다."""
+    return np.concatenate([np.asarray(lowdim9), np.asarray(sim_state)[..., 10:17]], -1)
+
+
+class StateStgReward:
+    """RvStgReward와 같은 헤드·offsets 규칙인데 입력이 특권 상태 16차원(state_feat)이다 — STG 보상 상한(2026-12-09).
+
+    sim 상태는 bind_env로 받은 env에서 observe 때마다 새로 읽는다(robosuite hard_reset이 MjSim을 매번 새로 만든다).
+    오프라인 채점은 저장된 lowdim·states로 observe_arrays를 직접 부른다.
+    """
+
+    def __init__(self, ckpt_path, normalizer=None, device="cpu", **_):
+        ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        self.device = torch.device(device)
+        self.K, self.W, self.num_bins = int(ck["K"]), int(ck["W"]), int(ck["num_bins"])
+        self.offsets = [int(o) for o in ck["offsets"]]
+        self.obs_keys, self.rgb_keys, self.obs_horizon, self.threshold = list(LOWDIM_KEYS), [], 2, None   # train_si 보정 데이터셋용
+        self.mu = torch.as_tensor(np.asarray(ck["mu"], np.float32), device=self.device)
+        self.sd = torch.as_tensor(np.asarray(ck["sd"], np.float32), device=self.device)
+        self.head = RvMlpHead(len(ck["mu"]), self.K, self.num_bins, self.W, hidden=int(ck.get("hidden", 256)))
+        self.head.load_state_dict(ck["state"])
+        self.head.to(self.device).eval().requires_grad_(False)
+        self.bins = torch.arange(self.num_bins, dtype=torch.float32, device=self.device)
+        self._env = None
+        self.reset()
+
+    def reset(self):
+        self._feats = []
+
+    def bind_env(self, env):
+        """robomimic 래퍼(또는 그걸 감싼 래퍼)에서 .sim을 가진 robosuite env까지 벗긴다."""
+        while not hasattr(env, "sim"):
+            env = env.env
+        self._env = env
+
+    def observe(self, obs_raw):
+        self.observe_arrays(np.concatenate([np.asarray(obs_raw[k], np.float32).ravel() for k in LOWDIM_KEYS]),
+                            self._env.sim.get_state().flatten())
+
+    def observe_arrays(self, lowdim9, sim_state):
+        self._feats.append(state_feat(np.asarray(lowdim9, np.float32), np.asarray(sim_state, np.float32)))
+
+    @torch.no_grad()
+    def dist(self):
+        t = len(self._feats) - 1
+        if t < 0:
+            raise RuntimeError("observe()로 프레임을 먼저 넣어야 한다")
+        x = torch.as_tensor(np.stack([self._feats[max(t - o, 0)] for o in self.offsets]), device=self.device)
+        return self.head(((x - self.mu) / self.sd)[None])[0, -1].softmax(-1)
+
+    def d(self, obs=None):
+        return (self.dist() * self.bins).sum().reshape(1)
