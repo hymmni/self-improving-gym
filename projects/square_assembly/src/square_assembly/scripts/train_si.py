@@ -60,6 +60,8 @@ from square_assembly.factory import registry
 from square_assembly.policies.diffusion import ddpo as ddpo_module
 from square_assembly.policies.diffusion.dstg_reward import DstgReward, calibrate_threshold
 from square_assembly.policies.diffusion.vip_stg_reward import load_stg_reward
+from square_assembly.runners.diffusion_trainer import DiffusionTrainer
+from square_assembly.runners.intervention_rollout import relative_to_world_chunk
 from square_assembly.runners.rollout import _build_obs_batch, maybe_speed_up_inference
 from square_assembly.policies.diffusion import dppo as dppo_module
 from square_assembly.utils.checkpoints import load_epoch_checkpoint, load_run_config, save_run_config
@@ -239,6 +241,8 @@ def collect_episode_si(env, policy, ddpo_fns, dstg_reward, normalizer, obs_keys,
             policy.unet, policy.inference_scheduler, global_cond, shape, device, generator=generator
         )
         action_chunk = normalizer.unnormalize_action(x_final[0].detach().cpu())  # (Tp, Da)
+        # 상대 궤적 정책이면 청크 시작 직전 관측(obs_history[-1])의 손끝 자세 기준 월드 목표로 바꾼다(아니면 그대로)
+        action_chunk = torch.as_tensor(relative_to_world_chunk(policy, action_chunk.numpy(), obs_history[-1]))
 
         for t in range(action_horizon):
             action = action_chunk[t].numpy()
@@ -528,6 +532,7 @@ def main(cfg: DictConfig):
         hdf5_path=cfg.calib_hdf5_path, obs_keys=list(dict.fromkeys([*dstg_reward.obs_keys, *obs_keys])),
         obs_horizon=dstg_reward.obs_horizon, pred_horizon=1, normalizer=normalizer,
         rgb_keys=list(dict.fromkeys([*dstg_reward.rgb_keys, *rgb_keys])),
+        relative_action_scale=DiffusionTrainer._relative_scale(task_cfg),   # 상대 궤적 정책이면 액션이 10차원이라 정규화기와 맞춘다
     )
     _, val_idx, n_train_demos, n_val_demos = _episode_split(calib_dataset, cfg.calib_val_fraction, cfg.calib_split_seed)
 
