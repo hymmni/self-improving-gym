@@ -968,3 +968,31 @@ class SquareAssemblyOracle:
                 self._go("release")  # 여기까지 왔는데 성공이 아니면 통째로 재시도
 
         return action
+
+
+def restore_exact(env, state, actions=None):
+    """저장된 sim 상태로 정확히 되돌린다 — scratch/oracle_smooth/classify.py restore()에서 옮김(2026-12-03).
+
+    reset_to는 qpos/qvel만 되돌린다. 솔버 warmstart·ctrl·act, 그리퍼 명령 누적값, 컨트롤러 목표가 남으면
+    앞 에피소드 영향이 이어진다(각 줄이 측정된 누출 하나를 막는다)."""
+    raw = env.env
+    sim = raw.sim
+    obs = env.reset_to({"states": state})
+    sim.data.qacc_warmstart[:] = 0
+    sim.data.ctrl[:] = 0  # 마지막 토크도 상태 밖이라 forward 결과·warmstart를 바꾼다
+    if sim.model.na:
+        sim.data.act[:] = 0
+    sim.forward()
+    for r in raw.robots:
+        for arm in r.arms:  # 그리퍼 명령 누적값은 기록된 액션의 마지막 열로 다시 적분한다 — 0이면 쥐던 손이 풀린다
+            g = r.gripper[arm]
+            g.current_action = np.zeros(g.dof)
+            for a in ([] if actions is None else actions):
+                g.format_action(a[-1:])
+        for c in r.part_controllers.values():  # reset_goal은 낡은 ref_pos를 쓰므로 update(force) 먼저
+            c.update(force=True)
+            mode = getattr(c, "_goal_update_mode", None)
+            c.reset_goal(**({"goal_update_mode": mode} if mode else {}))
+    sim.forward()
+    sim.data.qacc_warmstart[:] = 0
+    return obs
