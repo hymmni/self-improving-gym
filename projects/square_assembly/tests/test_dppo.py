@@ -65,23 +65,24 @@ def test_dppo_update_weights_each_denoising_step_by_its_discount():
     assert any(not torch.equal(a, b) for a, b in zip(before, policy.unet.parameters()))
 
 
-def _tiny_update_setup():
+def _tiny_update_setup(with_obs=False, hw=32):
     from square_assembly.scripts.train_si import _bind_sampler
     torch.manual_seed(0)
     policy = DiffusionPolicyImage(rgb_keys=["cam"], lowdim_keys=["state"], obs_dims={"state": 4}, obs_horizon=2,
-                                  action_dim=3, pred_horizon=4, num_kp=4, image_hw=(32, 32), down_dims=(32, 64),
+                                  action_dim=3, pred_horizon=4, num_kp=4, image_hw=(hw, hw), down_dims=(32, 64),
                                   num_train_timesteps=10, num_inference_steps=10).eval()
     maybe_speed_up_inference(policy, 5, eta=1.0)
     fns = _bind_sampler(eta=1.0, min_std=0.1)
     policy.inference_scheduler.set_timesteps(5)
-    obs = {"cam": torch.rand(6, 2, 3, 32, 32), "state": torch.randn(6, 2, 4)}
+    obs = {"cam": torch.rand(6, 2, 3, hw, hw), "state": torch.randn(6, 2, 4)}
     with torch.no_grad():
         cond = policy.get_global_cond(obs)
         _, xs = fns.sample_with_trace(policy.unet, policy.inference_scheduler, cond, (6, 4, 3), "cpu")
-    return policy, fns, cond, xs.transpose(0, 1).contiguous()
+    out = (policy, fns, cond, xs.transpose(0, 1).contiguous())
+    return out + (obs,) if with_obs else out
 
 
-def _run_update(policy, fns, cond, xs, critic, critic_opt, **over):
+def _run_update(policy, fns, cond, xs, critic, critic_opt, optimizer=None, global_cond_fn=None, **over):
     from square_assembly.scripts.train_si import _dppo_update
     base = dict(
         ft_denoising_steps=None, logp_batch=1000, gamma=0.9, gae_lambda=0.95, advantage_norm=False, seed0=0,
@@ -89,8 +90,39 @@ def _run_update(policy, fns, cond, xs, critic, critic_opt, **over):
         max_grad_norm=None, value_coef=0.5, policy=dict(action_horizon=2))
     cfg = OmegaConf.create({**base, **over})
     rewards = np.array([1.0, -2.0, 3.0, 0.5, 0.0, -1.0], dtype=np.float32)
-    return _dppo_update(policy, fns, torch.optim.SGD(policy.unet.parameters(), lr=1e-2), critic, critic_opt,
-                        cond, xs, rewards, [3, 3], policy.inference_scheduler.timesteps, 5, cfg, torch.device("cpu"), it=1)
+    return _dppo_update(policy, fns, optimizer or torch.optim.SGD(policy.unet.parameters(), lr=1e-2), critic, critic_opt,
+                        cond, xs, rewards, [3, 3], policy.inference_scheduler.timesteps, 5, cfg, torch.device("cpu"), it=1,
+                        global_cond_fn=global_cond_fn)
+
+
+def test_global_cond_fn_finetunes_the_encoder_and_keeps_the_first_ratio_at_one():
+    """global_cond_fn(인코더 미세조정)을 주면 업데이트가 인코더까지 움직인다. 수집 때와 같은 인코더로 다시 재므로 첫 비율은 1.
+    주지 않으면(기본) 저장된 global_cond만 써서 인코더는 그대로다."""
+    import copy
+    # 64px: ResNet 출력이 2x2라 SpatialSoftmax 좌표가 입력에 따라 변한다(32px면 1x1이라 인코더 그래디언트가 정확히 0)
+    policy, fns, cond, xs, obs = _tiny_update_setup(with_obs=True, hw=64)
+    for finetune in (False, True):
+        p = copy.deepcopy(policy)
+        before = [t.clone() for t in p.encoders.parameters()]
+        p.encoders.requires_grad_(finetune)
+        params = list(p.unet.parameters()) + (list(p.encoders.parameters()) if finetune else [])
+        fn = (lambda js, p=p: p.get_global_cond({k: v[torch.as_tensor(js)] for k, v in obs.items()})) if finetune else None
+        critic = dppo.Critic(cond.shape[-1], hidden=(8,))
+        _, info = _run_update(p, fns, cond, xs, critic, torch.optim.SGD(critic.parameters(), lr=0.0),
+                              optimizer=torch.optim.SGD(params, lr=1e-1), global_cond_fn=fn)
+        assert info["ratio_mean"] == pytest.approx(1.0, abs=1e-5)
+        assert any(not torch.equal(a, b) for a, b in zip(before, p.encoders.parameters())) == finetune
+
+
+def test_compact_obs_round_trips_k_over_255_images_exactly():
+    """수집 때 결정별 관측을 uint8로 줄여 저장해도(env 이미지는 k/255) 다시 펼친 값이 원래와 같아야 인코더 재계산이 수집 때와 같다."""
+    from square_assembly.scripts.train_si import _compact_obs, _stack_obs
+    obs = [{"cam": torch.randint(0, 256, (1, 2, 3, 8, 8)).float() / 255, "state": torch.randn(1, 2, 4)} for _ in range(3)]
+    stored = [_compact_obs(o, ["cam"]) for o in obs]
+    assert stored[0]["cam"].dtype == torch.uint8
+    back = _stack_obs(stored, ["cam"], "cpu")
+    torch.testing.assert_close(back["cam"], torch.cat([o["cam"] for o in obs]), rtol=0, atol=0)
+    torch.testing.assert_close(back["state"], torch.cat([o["state"] for o in obs]))
 
 
 def test_ppo_batch_accumulates_memory_chunks_into_one_optimizer_step():
@@ -122,3 +154,22 @@ def test_critic_can_step_with_every_ppo_minibatch():
         _run_update(policy, fns, cond, xs, critic, opt, logp_batch=10, update_epochs=2, critic_per_minibatch=flag)
         counts[flag] = n[0]
     assert counts == {False: 2, True: 6}   # 30쌍 / 10 = 미니배치 3개 x 2 epoch
+
+
+def test_separate_logprob_floor_keeps_rollout_noise_free_but_scores_every_step():
+    """샘플링 하한 0 + 로그확률 하한 0.1(2026-12-02, DPPO 원본의 두 하한 분리): 롤아웃의 마지막 단계는
+    노이즈 없는 평가처럼 결정론적이고, 로그확률은 그 단계까지 0.1 가우시안으로 유한하게 잰다."""
+    from square_assembly.policies.diffusion.ddpo import _transition
+    from square_assembly.scripts.train_si import _bind_sampler
+    policy, _, cond, _ = _tiny_update_setup()
+    sch = policy.inference_scheduler
+    fns = _bind_sampler(eta=1.0, min_std=0, logp_min_std=0.1)
+    with torch.no_grad():
+        _, xs = fns.sample_with_trace(policy.unet, sch, cond, (6, 4, 3), "cpu")
+        t = sch.timesteps[-1].expand(6)
+        mean, _ = _transition(sch, xs[-2], policy.unet(xs[-2], t, cond), t)
+        assert torch.allclose(xs[-1], mean)                               # 마지막 단계에 탐색 노이즈가 없다
+        lp = fns.step_logp_elem(policy.unet, sch, cond, xs[-2], xs[-1], t)
+    # 평균에 정확히 놓였으므로 원소별 로그확률은 N(0, 0.1²)의 최대값 그대로
+    assert torch.allclose(lp, torch.full_like(lp, -np.log(0.1) - 0.5 * np.log(2 * np.pi)), atol=1e-5)
+    assert _bind_sampler(eta=1.0, min_std=0.1).step_logp.keywords["min_std"] == 0.1   # 기본은 예전처럼 공통

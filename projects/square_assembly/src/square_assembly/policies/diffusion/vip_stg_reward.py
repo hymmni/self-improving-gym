@@ -76,4 +76,7 @@ class VipStgReward(DstgReward):
 def load_stg_reward(ckpt_path, normalizer, **kwargs):
     """체크포인트 종류에 맞는 보상 래퍼를 돌려준다 — VIP 캐시 예측기엔 cache_meta가, ResNet 예측기엔 policy_ckpt가 있다."""
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    if ckpt.get("kind") == "rv_mlp":   # RynnValue식 단독 예측기(과거 K장) — rv_stg_reward.py
+        from square_assembly.policies.diffusion.rv_stg_reward import RvStgReward
+        return RvStgReward(ckpt_path, normalizer, **kwargs)
     return VipStgReward(ckpt_path, normalizer, **kwargs) if "cache_meta" in ckpt else DstgReward(ckpt_path, **kwargs)

@@ -22,6 +22,8 @@ clip_ratio_base: 0.001     # 평균으로 재므로(dppo.reduce_logp) 이렇게 
 clip_ratio_rate: 3         # 그 사이는 지수적으로 넓어진다
 gamma_denoising: 0.99      # 디노이징 할인 — 노이즈가 많은 앞 단계일수록 어드밴티지를 덜 반영
 min_denoising_std: 0.1     # 탐색 노이즈 하한(정규화된 행동 단위). 샘플링·로그확률 공통, 마지막 단계에도 적용
+min_logprob_std: null      # 로그확률 쪽 하한만 따로(null=min_denoising_std와 같음). 원본의 min_logprob_denoising_std.
+                           # min_denoising_std=0 + 0.1이면 롤아웃은 노이즈 없는 평가와 같고 확률비는 안정적이다
 update_epochs: 4           # 한 배치를 몇 번 재사용하는가. 이게 DDPO-SF 대비 유일한 이득원이다
 gae_lambda: 0.95
 value_coef: 0.5
@@ -40,7 +42,14 @@ success_bonus: 0.0         # >0이면 환경 성공 에피소드의 마지막 �
 failure_penalty: 0.0       # >0이면 성공 못 하고 끝난(타임아웃) 에피소드의 마지막 결정에서 뺀다(같은 조건)
 dense_reward: true         # false면 성공·실패 모두 밀집(STG) 보상을 버리고 종료 보상만(희소 보상 점검용, 같은 조건)
 zero_failure_dense: false  # true면 실패 에피소드의 밀집(STG) 보상을 0으로 버리고 종료 벌점만 남긴다(같은 조건)
+finetune_encoder: false    # true면 인코더도 미세조정(DPPO 원본처럼 액터 전체). 보상 예측기가 정책 인코더와 따로일 때만(공유 헤드면 보상이 같이 움직인다)
+encoder_lr_scale: 0.1      # 인코더 학습률 = lr × 이 값(BC 때 encoder_lr_scale과 같은 관례)
 hack_filter_threshold: null  # 숫자면 실패했는데 STG 보상 합(종료 벌점 제외)이 이보다 큰 에피소드를 업데이트에서 뺀다(10/6 "해킹형 실패" 정의는 100)
+hacky_as_failure: false     # true면 야매 성공(환경 성공인데 마지막 파지가 손잡이 아님)을 실패로 친다 — 성공 보상·성공률에서 빠짐. 개수는 늘 기록(n_hacky)
+drop_hacky: false           # true면 야매 성공 에피소드를 업데이트에서 뺀다(밀집 보상만 쓸 때 야매도 성공만큼 리턴을 받으므로). filtered에 함께 센다
+reward_scale_running: false  # DPPO 원본(cfg train.reward_scale_running=True): 보상을 역방향 할인합(γ 0.99 고정, 원본 기본값)의 이동 표준편차로 나눔, ±10 자름
+n_critic_warmup_itr: 0      # DPPO 원본 Square 이미지 설정은 2: 처음 n iteration은 크리틱만 학습(정책 고정)
+resume: false               # true면 out 폴더의 si_resume_state.pt(iteration마다 덮어씀)에서 이어 iterations(전체 목표)까지 돈다
 reinforce_scale: 5.0e-2    # 논문 c
 lr: 1.0e-6                 # (DPPO 원본의 이미지 정책 actor_lr은 1e-5 — algo=dppo로 돌릴 땐 재검토)
                            # 파인튜닝이라 사전학습 lr(1e-4)보다 훨씬 작게 — train.yaml의
