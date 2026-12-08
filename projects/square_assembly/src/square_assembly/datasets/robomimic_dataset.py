@@ -54,7 +54,11 @@ class RobomimicSequenceDataset(torch.utils.data.Dataset):
         rgb_keys=(),
         hdf5_cache_mode="low_dim",
         extra_keys=(),
+        relative_action_scale=None,
     ):
+        # relative_action_scale: 주면 delta 액션을 UMI식 상대 궤적(10차원, utils/relative_action.py)으로 바꿔 반환 —
+        # 기준은 관측 이력의 마지막(=청크 시작) 프레임 손끝 자세. 값은 OSC delta 1.0의 m/rad (6,)
+        self.relative_action_scale = None if relative_action_scale is None else np.asarray(relative_action_scale, dtype=np.float64)
         self.rgb_keys = list(rgb_keys)
         low_dim_keys = [k for k in obs_keys if k not in self.rgb_keys]
         _ensure_obs_utils_initialized(low_dim_keys, self.rgb_keys)
@@ -157,7 +161,13 @@ class RobomimicSequenceDataset(torch.utils.data.Dataset):
         # rgb: (To,H,W,C) uint8값 → (To,C,H,W) float[0,1]
         for key in self.rgb_keys:
             obs[key] = obs[key].permute(0, 3, 1, 2) / 255.0
-        action = torch.as_tensor(raw[self.action_key][-self.pred_horizon :], dtype=torch.float32)
+        if self.relative_action_scale is not None:
+            from square_assembly.utils.relative_action import window_relative
+            rel = window_relative(raw["obs"]["robot0_eef_pos"], raw["obs"]["robot0_eef_quat"], raw[self.action_key],
+                                  self.obs_horizon - 1, self.relative_action_scale)
+            action = torch.as_tensor(rel[-self.pred_horizon :], dtype=torch.float32)
+        else:
+            action = torch.as_tensor(raw[self.action_key][-self.pred_horizon :], dtype=torch.float32)
         action_mask = torch.as_tensor(
             raw["pad_mask"][-self.pred_horizon :, 0], dtype=torch.bool
         )
