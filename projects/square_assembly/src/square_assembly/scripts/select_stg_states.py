@@ -29,15 +29,17 @@ def select(episodes, per_phase, max_per_episode, rng):
     for demo in sorted(episodes, key=lambda d: int(d.split("_")[-1])):
         for t in range(MIN_T, len(episodes[demo])):
             cands[phase_of(episodes[demo][t])].append((demo, t))
-    out = []
-    for p in PHASES:
-        used, c = {}, cands[p]
+    # 성공 프레임 이후 제외는 수집기가 맡는다: collect_policy_rollouts는 성공 시점에서 에피소드를 끊는다.
+    out, used = [], {}  # used: 에피소드당 개수, 모든 단계 합산
+    for p in ("at_peg", "lifted", "table"):  # 드문 단계부터 채워 at_peg가 굶지 않게 한다
+        c, n = cands[p], 0
         for i in rng.permutation(len(c)):
             demo, t = c[i]
             if used.get(demo, 0) < max_per_episode:
                 used[demo] = used.get(demo, 0) + 1
                 out.append((demo, t, p))
-                if sum(used.values()) == per_phase:
+                n += 1
+                if n == per_phase:
                     break
     return out
 
