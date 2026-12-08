@@ -2,7 +2,9 @@
 
 사람 시연(data/square_quest_random30.hdf5)과 같은 키·해상도(84, 카메라 2개)·delta 액션으로 쓴다 — 학습 쪽은 파일만 바꾸면 된다.
 - 성공(env 판정 + 마지막 파지가 손잡이)만 demo_N으로 저장하고, 실패·불가·물리 엔진 끼임(glitch)은 버리고 새 초기 상태로 다시 돈다.
-- 오라클은 시작할 때 손을 열고 기다린다(release 10스텝) — 그 정지 구간은 앞에서 잘라 낸다(시연이 멈춘 채 시작하면 정책도 멈춰 있기 쉽다).
+- 리셋 직후부터 그대로 저장한다(앞의 그리퍼 여는 정지 구간도 포함). 2026-12-08에 그 구간을 잘라 냈더니 시연이 모두
+  다 열린 그리퍼(폭 0.077)에서 시작해, 리셋 상태(0.042)를 못 본 DP가 시작하자마자 그리퍼를 닫았다(전체 범위 DP 0/9).
+- --live PATH면 스텝마다 현재 화면(agentview + 왼쪽 아래 wrist)을 PATH에 덮어쓴다 — scripts/live_view로 띄워 본다.
 
 사용: python -m square_assembly.scripts.collect_oracle_demos --episodes 30 --out data/square_oracle30.hdf5
 """
@@ -18,13 +20,20 @@ _KW = dict(profile=(0.008, 0.0006), blend=True, align_peg=True, keep_grasp=True,
 _HANDLE, _BODY = ["SquareNut_g4"], [f"SquareNut_g{i}" for i in range(4)]
 
 
-def trim_idle_start(actions):
-    """앞쪽 정지 스텝 수(팔 액션 6차원이 모두 0인 연속 구간)."""
-    moving = np.flatnonzero(np.any(np.abs(np.asarray(actions)[:, :6]) > 1e-9, axis=1))
-    return int(moving[0]) if moving.size else len(actions)
+def write_live(path, obs, rgb_keys, text):
+    """agentview를 4배로 키우고 wrist를 왼쪽 아래에 넣어 path에 원자적으로 덮어쓴다(보기용, 데이터와 무관)."""
+    import cv2
+
+    big = cv2.resize(obs[rgb_keys[0]], (336, 336), interpolation=cv2.INTER_NEAREST)
+    big[-168:, :168] = cv2.resize(obs[rgb_keys[1]], (168, 168), interpolation=cv2.INTER_NEAREST)
+    big = cv2.cvtColor(big, cv2.COLOR_RGB2BGR)
+    cv2.putText(big, text, (4, 16), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
+    tmp = path + ".tmp.png"
+    cv2.imwrite(tmp, big)
+    os.replace(tmp, path)
 
 
-def run_episode(env, max_steps, obs_keys, rgb_keys):
+def run_episode(env, max_steps, obs_keys, rgb_keys, live=None, tag=""):
     from square_assembly.runners.square_oracle import SquareAssemblyOracle
     from square_assembly.scripts.collect_square_scripted_intervention import _to_storage
 
@@ -37,6 +46,8 @@ def run_episode(env, max_steps, obs_keys, rgb_keys):
     for t in range(max_steps):
         obs_ep.append({k: _to_storage(k, obs[k], rgb_keys) for k in obs_keys})
         states.append(np.asarray(raw.sim.get_state().flatten()))
+        if live:
+            write_live(live, obs_ep[-1], rgb_keys, f"{tag} t={t} {orc.phase}")
         a = np.asarray(orc(t, obs), dtype=np.float64)
         actions.append(a)
         obs, *_ = env.step(a)
@@ -58,6 +69,7 @@ def main():
                     help="이 체크포인트의 task 설정(env·카메라·obs 키)을 그대로 쓴다 — 사람 시연 정책과 같은 env")
     ap.add_argument("--max-steps", type=int, default=900)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--live", default=None, help="스텝마다 현재 화면 PNG를 덮어쓸 경로(보기용)")
     args = ap.parse_args()
 
     from square_assembly.scripts.collect_square_scripted_intervention import wait_for_renderer, write_episode
@@ -76,26 +88,25 @@ def main():
         grp.attrs["env_args"] = json.dumps(env.serialize(), indent=4)
         total = 0
         while len(grp) < args.episodes:
-            ep, why = run_episode(env, args.max_steps, obs_keys, rgb_keys)
+            ep, why = run_episode(env, args.max_steps, obs_keys, rgb_keys, args.live, f"{os.path.basename(args.out)} try {tries + 1} saved {len(grp)}")
             tries += 1
             log.append(why)
             if ep is None:
                 print(f"try {tries}: {why} — 버리고 다시", flush=True)
                 continue
             obs_ep, states, actions = ep
-            s = trim_idle_start(actions)
             name = f"demo_{len(grp)}"
-            g, rough = write_episode(grp, name, actions[s:], np.ones(len(actions) - s, dtype=np.int64), states[s:], obs_ep[s:],
+            g, rough = write_episode(grp, name, actions, np.ones(len(actions), dtype=np.int64), states, obs_ep,
                                      obs_keys, rgb_keys, rgb_keys[0], "oracle", env.env.sim.model.get_xml())
             if not all(2.0 < r < 15.0 for r in rough):   # 렌더 노이즈(collect_square_scripted_intervention과 같은 기준)
                 del grp[name]
                 print(f"try {tries}: 렌더 노이즈 — 버리고 다시", flush=True)
                 continue
-            g.attrs.update(is_success=True, source="oracle", oracle_kwargs=json.dumps(_KW), trimmed_idle=s)
-            total += len(actions) - s
+            g.attrs.update(is_success=True, source="oracle", oracle_kwargs=json.dumps(_KW))
+            total += len(actions)
             grp.attrs["total"] = total
             f.flush()
-            print(f"try {tries}: {name} {len(actions) - s}스텝 (앞 정지 {s}스텝 잘라냄)", flush=True)
+            print(f"try {tries}: {name} {len(actions)}스텝", flush=True)
         grp.attrs["tries"] = json.dumps(log)
     print(f"완료: {args.episodes}개 / 시도 {tries} — 사유별 {dict(zip(*np.unique(log, return_counts=True)))}")
 
