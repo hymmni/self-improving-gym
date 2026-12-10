@@ -146,6 +146,8 @@ class IKActionEnv:
     # 남은 오차를 손목이 떠맡아 꼬였다(2026-12-10 지연 개입 6개 중 2개). 영공간 한계 회피는 소용없다 — 손끝을 고정한 채 움직일 수
     # 있는 방향은 팔꿈치 회전(swivel)뿐이라 굽힘이 들어 있지 않다. 시연 115개(최대 −0.39)·정책 롤아웃(최대 −0.40)은 이 안이다.
     _ELBOW_MAX = -0.3
+    _SLOW_DQ = 0.03   # rad/스텝 — 못 푼 스텝의 관절 이동 상한(정상 스텝은 0.15까지)
+    _POS_TOL = 0.03   # m — IK 해의 손끝이 목표에서 이보다 멀면 못 푼 것으로 본다(돌진한 해는 9~28cm, 1cm로 두면 정상 시연도 걸렸다)
 
     def __init__(self, env):
         self._env = env
@@ -178,13 +180,25 @@ class IKActionEnv:
             self._d = mujoco.MjData(m)
         d = self._d
         a = np.asarray(action, dtype=np.float64)
-        p = d0.site_xpos[site] + self.action_scale[:3] * a[:3]
-        R = Rotation.from_rotvec(self.action_scale[3:] * a[3:6]).as_matrix() @ d0.site_xmat[site].reshape(3, 3)
-        d.qpos[:] = d0.qpos
-        d.qpos[qi] = np.clip(d0.qpos[qi], lo + self._MARGIN, hi - self._MARGIN)
-        _ik_solve(m, d, site, qi, vi, lo + self._MARGIN, hi - self._MARGIN, p, None, np.zeros((3, m.nv)), np.zeros((3, m.nv)),
-                  self._ITERS, 5e-4, R_target=R, rot_tol=2e-3)
-        return d.qpos[qi].copy()
+        q0 = np.clip(d0.qpos[qi], lo + self._MARGIN, hi - self._MARGIN)
+        # IK가 못 풀면(관절 한계에 막힌 채 손목을 크게 돌리라 할 때) 목표에서 20cm 떨어진 해를 내고, 관절 PD가 그쪽으로
+        # 팔을 확 끌어 돌진했다(2026-12-10 기댄 너트 개입). 한 스텝 목표를 절반씩 줄여 다시 풀고, 끝내 못 풀면 처음 해 쪽으로
+        # 관절당 _SLOW_DQ만 간다 — 제자리에 두면 오라클이 그 자세에 갇혔다(156개 중 6개 더 실패).
+        first = None
+        for frac in (1.0, 0.5, 0.25):
+            p = d0.site_xpos[site] + frac * self.action_scale[:3] * a[:3]
+            R = Rotation.from_rotvec(frac * self.action_scale[3:] * a[3:6]).as_matrix() @ d0.site_xmat[site].reshape(3, 3)
+            d.qpos[:] = d0.qpos
+            d.qpos[qi] = q0
+            _ik_solve(m, d, site, qi, vi, lo + self._MARGIN, hi - self._MARGIN, p, None, np.zeros((3, m.nv)), np.zeros((3, m.nv)),
+                      self._ITERS, 5e-4, R_target=R, rot_tol=2e-3)
+            mujoco.mj_kinematics(m, d)
+            if np.linalg.norm(d.site_xpos[site] - p) < self._POS_TOL:
+                return d.qpos[qi].copy()
+            if first is None:
+                first = d.qpos[qi].copy()
+        dq = first - q0
+        return q0 + dq * min(1.0, self._SLOW_DQ / max(np.abs(dq).max(), 1e-9))
 
     def step(self, action):
         action = np.asarray(action, dtype=np.float64)
