@@ -55,7 +55,8 @@ mouse와 같은 Tk 창·키 조작을 쓰되 마우스는 무시하고 Quest 3S 
 `--nut-yaw-exclude LO HI`면 너트 초기 yaw에서 그 구간(도)을 빼고 나머지에서 뽑는다. 값은 hdf5(data.attrs)에 남고
 merge_demo_hdf5가 env_args.env_kwargs로 옮기므로 그 데이터로 학습한 정책의 학습 중 평가·eval·train_si도 같은 범위를 쓴다.
 
-`--random-delay`(mouse/quest): Tab을 누른 스텝 t_press에서 d ~ U{0..max_steps−t_press−1}를 뽑아 t0 = t_press+d에
+`--random-delay`: 기본(오라클) 모드에선 's'를 누른 스텝에서 같은 방식으로 지연을 뽑아 t0에 오라클(손잡이로만 꽂는 설정,
+900스텝 한도)에 넘긴다(다시 's' = 취소, [g] 없음, attrs intv_oracle=True). mouse/quest: Tab을 누른 스텝 t_press에서 d ~ U{0..max_steps−t_press−1}를 뽑아 t0 = t_press+d에
 넘겨받는다. 그동안 정책이 계속 몰고 화면엔 TAKEOVER PENDING만 뜬다(남은 시간은 안 보임). 지연 중 Tab을 다시 누르면 취소.
 지연 중 [g]는 "더는 못 기다린다": t_press..지금 사이에서 균등하게 뽑은 스텝으로 되감아 거기서 넘겨받는다(t_force에 기록,
 d_drawn은 원래 뽑힌 지연).
@@ -375,8 +376,8 @@ def run(base_ckpt, episodes, max_steps, out, camera, trigger_key, quit_key,
         raise ValueError("--replay-src는 --mode mouse/quest에서만, --random-delay·--human-only 없이 쓴다")
     if replay_src:
         handback = False   # 시간 제한이 없어서 정책에 돌려주면 끝나지 않는다
-    if random_delay and (not human_ui or human_only or redo):
-        raise ValueError("--random-delay는 --mode mouse/quest의 정책 롤아웃 수집에서만 쓴다(--human-only·--redo 제외)")
+    if random_delay and (human_only or redo):
+        raise ValueError("--random-delay는 정책 롤아웃 수집에서만 쓴다(--human-only·--redo 제외)")
     if (human_only or stg_ckpt) and not human_ui:
         raise ValueError("--human-only, --stg-ckpt는 --mode mouse/quest에서만 쓴다")
     if display_size > _MAX_DISPLAY:
@@ -453,8 +454,11 @@ def run(base_ckpt, episodes, max_steps, out, camera, trigger_key, quit_key,
             stg_bins=stg_bins, random_delay=random_delay, max_steps=max_steps, handback=handback,
         )
     else:
+        from square_assembly.scripts.collect_oracle_demos import _KW   # 손잡이로만 꽂는 지금 오라클 설정
+
         interv = ScriptedFailureIntervention(
-            SquareAssemblyOracle(env), trigger_key=trigger_key, quit_key=quit_key, window_name=window_name,
+            SquareAssemblyOracle(env, **_KW), trigger_key=trigger_key, quit_key=quit_key, window_name=window_name,
+            random_delay=random_delay, max_steps=max_steps, oracle_max_steps=900,   # 900 = 오라클 정답 라벨과 같은 한도
         )
 
     def predict_fn(history):
@@ -754,7 +758,7 @@ def main():
                     help="너트 초기 yaw에서 뺄 구간(도), 예: -10 125 — 손목 카메라에 구멍이 보이게 못 잡는 초기화. "
                          "hdf5에 기록되고 merge_demo_hdf5가 env_args로 옮겨 학습 중 평가·RL까지 따라간다")
     ap.add_argument("--random-delay", action="store_true",
-                    help="[mouse/quest] Tab을 누르면 d ~ U{0..max_steps−t_press−1} 스텝 뒤에 넘겨받는다(그동안 정책이 계속 몬다, "
+                    help="[오라클 모드는 's', mouse/quest는 Tab] 누르면 d ~ U{0..max_steps−t_press−1} 스텝 뒤에 넘겨받는다(그동안 정책이 계속 몬다, "
                          "다시 Tab = 취소). 넘겨받은 뒤엔 정책에 돌려주지 않고 max_steps도 안 걸린다(성공 또는 [q]로 끝). "
                          "에피소드 attrs에 t_press·delay_d·t0·max_delay·delay_seed·delay_events를 남긴다")
     ap.add_argument("--replay-src", default=None,

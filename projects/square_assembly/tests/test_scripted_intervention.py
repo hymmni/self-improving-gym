@@ -210,3 +210,35 @@ def test_rot_delta_to_turns_toward_any_target_frame():
     action, angle = rot_delta_to(_DOWN_X, tilt @ _DOWN_X, 1.0)
     assert abs(angle - t) < 1e-6
     np.testing.assert_allclose(action, [0, t / 0.5, 0], atol=1e-9)   # y축 회전, OSC 스케일 0.5rad
+
+
+def test_random_delay_hands_over_at_drawn_step_and_records_it():
+    interv, oracle = _make(random_delay=True, max_steps=100)
+    for t in range(10):
+        assert interv(t, {}) is None
+    interv.trigger()                       # t_press = 10
+    t0 = interv.delay_events[-1]["t0"]
+    assert 10 <= t0 < 100
+    for t in range(10, t0):
+        assert interv(t, {}) is None       # 지연 중엔 정책이 몬다
+    assert interv(t0, {}) is not None and oracle.calls == 1
+    rec = interv.delay_record()
+    assert (rec["t_press"], rec["t0"], rec["ended_during_delay"]) == (10, t0, False)
+
+
+def test_random_delay_second_press_cancels():
+    interv, _ = _make(random_delay=True, max_steps=100)
+    interv(0, {})
+    interv.trigger()
+    interv.trigger()
+    assert all(interv(t, {}) is None for t in range(1, 200))
+    assert interv.delay_record()["t0"] == -1 and interv.delay_events[0]["status"] == "cancelled"
+
+
+def test_oracle_step_cap_ends_episode():
+    interv, _ = _make(oracle_max_steps=3)
+    interv.trigger()
+    for t in range(3):
+        assert not interv.should_end()
+        interv(t, {})
+    assert interv.should_end()
