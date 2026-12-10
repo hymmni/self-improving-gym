@@ -106,7 +106,8 @@ class ScriptedFailureIntervention:
     def should_end(self):
         # 오라클이 물리 엔진 끼임을 감지하면 더 돌릴 이유가 없다 — 수집 스크립트가 이 에피소드를 버리고 다시 돈다
         over = self.oracle_max_steps is not None and self._oracle_steps >= self.oracle_max_steps
-        return self._quit_requested or self.redo_requested or over or bool(getattr(self.oracle, "glitch", False))
+        gave_up = getattr(self.oracle, "phase", None) == "give_up"   # 너트에 팔이 닿지 않는다 — 기다려도 안 움직인다
+        return self._quit_requested or self.redo_requested or over or gave_up or bool(getattr(self.oracle, "glitch", False))
 
     def __call__(self, step, obs_raw):
         """intervention_fn 계약: action(ndarray) 또는 None(정책이 실행)."""

@@ -39,14 +39,14 @@ def make_oracle_env(task):
     return make_eval_env(task)
 
 
-def run_oracle(env, state, actions):
+def run_oracle(env, state, actions, kw=None):
     from square_assembly.runners.square_oracle import SquareAssemblyOracle, restore_exact
     from square_assembly.scripts.branch_rollout import grasp_part
     from square_assembly.scripts.collect_oracle_demos import _KW
 
     np.random.seed(0)  # 스텝 안에서 전역 난수를 쓴다
     obs = restore_exact(env, state, actions)
-    orc = SquareAssemblyOracle(env, **_KW)
+    orc = SquareAssemblyOracle(env, **{**_KW, **(kw or {})})
     orc.reset()
     last = None
     for t in range(MAX_STEPS):
@@ -75,12 +75,15 @@ def main():
     p.add_argument("--shard", default="0/1", help="i/n: n개마다 i번째만")
     p.add_argument("--task-from", default="outputs/square_quest_20261204/random30_rel_e500/policy_epoch500.pt",
                    help="파일 attrs에 ckpt가 없을 때 쓸 task config")
+    p.add_argument("--task", default=None, help="모든 상태에 이 체크포인트의 task config(제어기)를 쓴다 — 파일 attrs의 ckpt 무시")
+    p.add_argument("--oracle-kw", default="{}", help="_KW에 덮어쓸 오라클 인자(JSON) — 변형 비교용")
     args = p.parse_args()
     i, n = map(int, args.shard.split("/"))
     items = json.load(open(args.selection))[i::n]
     os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
 
     tasks, env, out = {}, None, []
+    kw = json.loads(args.oracle_kw)
 
     def fresh(task):
         nonlocal env
@@ -93,14 +96,14 @@ def main():
 
     for k, it in enumerate(items):
         with h5py.File(it["file"]) as h:
-            ckpt = str(h.attrs.get("ckpt", args.task_from))
+            ckpt = args.task or str(h.attrs.get("ckpt", args.task_from))
             g = h["data"][it["demo"]]
             state, actions = g["states"][int(it["t"])], g["actions"][:int(it["t"])]
         if ckpt not in tasks:
             tasks[ckpt] = oracle_task(ckpt)
             if not out:  # 프로세스 첫 롤아웃은 결과가 1~2스텝 달랐다 — env만 버리면 부족해 한 번 돌려 버린다(12/09)
-                run_oracle(fresh(tasks[ckpt]), state, actions)
-        runs = [run_oracle(fresh(tasks[ckpt]), state, actions) for _ in range(args.repeat)]
+                run_oracle(fresh(tasks[ckpt]), state, actions, kw)
+        runs = [run_oracle(fresh(tasks[ckpt]), state, actions, kw) for _ in range(args.repeat)]
         r = dict(it, **runs[0])
         if args.repeat > 1:
             r["steps_runs"] = [x["steps"] for x in runs]

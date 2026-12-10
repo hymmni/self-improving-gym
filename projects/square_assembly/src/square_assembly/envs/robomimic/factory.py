@@ -147,6 +147,7 @@ class IKActionEnv:
         self._env = env
         self.action_scale = IK_ACTION_SCALE
         self._d = None
+        self.joint_override = None   # 오라클이 관절 공간 경로를 직접 줄 때: 다음 한 스텝만 IK 대신 이 관절 목표
 
     def __getattr__(self, name):
         return getattr(self._env, name)
@@ -182,7 +183,8 @@ class IKActionEnv:
 
     def step(self, action):
         action = np.asarray(action, dtype=np.float64)
-        return self._env.step(np.concatenate([self.joint_target(action), action[6:]]))
+        q, self.joint_override = self.joint_override, None
+        return self._env.step(np.concatenate([self.joint_target(action) if q is None else q, action[6:]]))
 
 
 class AbsRot6dActionEnv:
