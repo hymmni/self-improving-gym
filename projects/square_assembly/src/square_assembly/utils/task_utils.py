@@ -200,11 +200,15 @@ def make_eval_env(task_cfg, render=False, renderer="mjviewer", image_size_overri
             list(task_cfg.camera_names), image_size=image_size_override or task_cfg.image_size,
             gripper_types=gripper_types, env_kwargs=env_kwargs,
         )
+        from square_assembly.envs.robomimic.factory import IKActionEnv, is_ik_controller
+        if is_ik_controller((env_kwargs or {}).get("controller_configs")):   # 관절 위치 제어 + IK(UMI 방식, 2026-12-08)
+            env = IKActionEnv(env)
         _burn_first_episode(env)
         if task_cfg.get("abs_rot6d_action", False) or task_cfg.get("relative_action", False):
             from square_assembly.envs.robomimic.factory import AbsRot6dActionEnv
             env = AbsRot6dActionEnv(env, obs_frame=bool(task_cfg.get("relative_action", False)))
         return env
-    from square_assembly.envs.robomimic.factory import make_lowdim_env
-    return make_lowdim_env(task_cfg.env_name, task_cfg.robots, list(task_cfg.obs_keys),
-                            render=render, renderer=renderer, gripper_types=gripper_types, env_kwargs=env_kwargs)
+    from square_assembly.envs.robomimic.factory import IKActionEnv, is_ik_controller, make_lowdim_env
+    env = make_lowdim_env(task_cfg.env_name, task_cfg.robots, list(task_cfg.obs_keys),
+                          render=render, renderer=renderer, gripper_types=gripper_types, env_kwargs=env_kwargs)
+    return IKActionEnv(env) if is_ik_controller((env_kwargs or {}).get("controller_configs")) else env

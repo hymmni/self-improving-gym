@@ -199,7 +199,7 @@ def fk_site(raw, q):
     return d.site_xpos[site].copy(), d.site_xmat[site].reshape(3, 3).copy()
 
 
-def _ik_solve(m, d, site, qi, vi, lo, hi, target, a, jp, jr, iters, tol, R_target=None):
+def _ik_solve(m, d, site, qi, vi, lo, hi, target, a, jp, jr, iters, tol, R_target=None, rot_tol=0.05):
     """R_target이 있으면 자세 전체를, 없으면 접근 축(site z열)만 a에 맞춘다."""
     import mujoco
 
@@ -210,7 +210,7 @@ def _ik_solve(m, d, site, qi, vi, lo, hi, target, a, jp, jr, iters, tol, R_targe
         Rc = d.site_xmat[site].reshape(3, 3)
         e_r = (0.5 * sum(np.cross(Rc[:, i], R_target[:, i]) for i in range(3)) if R_target is not None
                else np.cross(Rc[:, 2], a))
-        if np.linalg.norm(e_p) < tol and np.linalg.norm(e_r) < 0.05:
+        if np.linalg.norm(e_p) < tol and np.linalg.norm(e_r) < rot_tol:
             return True
         mujoco.mj_jacSite(m, d, jp, jr, site)
         J = np.vstack([jp[:, vi], jr[:, vi]])
