@@ -142,12 +142,15 @@ class IKActionEnv:
 
     _MARGIN = 0.02   # rad — 관절 한계에서 이만큼 안쪽
     _ITERS = 50
+    # 팔꿈치(j4) 상한. 완전히 편 팔꿈치(한계 −0.07)는 특이점이라, 거기 닿으면 지금 관절에서 푸는 IK가 팔꿈치를 다시 굽히지 못하고
+    # 남은 오차를 손목이 떠맡아 꼬였다(2026-12-10 지연 개입 6개 중 2개). 영공간 한계 회피는 소용없다 — 손끝을 고정한 채 움직일 수
+    # 있는 방향은 팔꿈치 회전(swivel)뿐이라 굽힘이 들어 있지 않다. 시연 115개(최대 −0.39)·정책 롤아웃(최대 −0.40)은 이 안이다.
+    _ELBOW_MAX = -0.3
 
     def __init__(self, env):
         self._env = env
         self.action_scale = IK_ACTION_SCALE
         self._d = None
-        self.joint_override = None   # 오라클이 관절 공간 경로를 직접 줄 때: 다음 한 스텝만 IK 대신 이 관절 목표
 
     def __getattr__(self, name):
         return getattr(self._env, name)
@@ -169,6 +172,8 @@ class IKActionEnv:
         site = robot.eef_site_id[robot.arms[0]]
         qi, vi = np.asarray(robot._ref_joint_pos_indexes), np.asarray(robot._ref_joint_vel_indexes)
         lo, hi = m.jnt_range[np.asarray(robot._ref_joint_indexes)].T
+        hi = hi.copy()
+        hi[3] = min(hi[3], self._ELBOW_MAX + self._MARGIN)
         if self._d is None or self._d.model is not m:
             self._d = mujoco.MjData(m)
         d = self._d
@@ -183,8 +188,7 @@ class IKActionEnv:
 
     def step(self, action):
         action = np.asarray(action, dtype=np.float64)
-        q, self.joint_override = self.joint_override, None
-        return self._env.step(np.concatenate([self.joint_target(action) if q is None else q, action[6:]]))
+        return self._env.step(np.concatenate([self.joint_target(action), action[6:]]))
 
 
 class AbsRot6dActionEnv:

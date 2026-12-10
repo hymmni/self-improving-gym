@@ -175,15 +175,13 @@ def _arm(raw):
     return mujoco, m, raw.sim.data._data, robot, robot.eef_site_id[robot.arms[0]], qi, np.asarray(robot._ref_joint_vel_indexes), lo, hi
 
 
-def ik_pose(raw, target, R_target, margin=0.0, iters=300, tol=0.01, home_first=False):
+def ik_pose(raw, target, R_target, margin=0.0, iters=300, tol=0.01):
     """grip site를 위치 target·자세 R_target(site_xmat)으로 보내는 팔 관절각(한계에서 margin 안쪽). 지금 자세, 로봇 기본 자세
-    순으로 풀어 처음 찾은 해, 없으면 None. sim 복사본에서 푼다. home_first면 기본 자세부터 — 팔을 편 채 넘겨받았을 때 지금 자세에서
-    풀면 편 해가 나와 그 자세로 간다(관절 공간 경로는 두 해 사이를 보간하므로 어느 해든 갈 수 있다)."""
+    순으로 풀어 처음 찾은 해, 없으면 None. sim 복사본에서 푼다."""
     mujoco, m, d0, robot, site, qi, vi, lo, hi = _arm(raw)
     d = mujoco.MjData(m)
     jp, jr = np.zeros((3, m.nv)), np.zeros((3, m.nv))
-    starts = (d0.qpos[qi], np.asarray(robot.init_qpos))
-    for start in starts[::-1] if home_first else starts:
+    for start in (d0.qpos[qi], np.asarray(robot.init_qpos)):
         d.qpos[:] = d0.qpos
         d.qpos[qi] = start
         if _ik_solve(m, d, site, qi, vi, lo + margin, hi - margin, target, None, jp, jr, iters, tol, R_target=R_target):
@@ -358,15 +356,6 @@ def read_privileged_state(raw):
     }
 
 
-def _find_ik_env(env):
-    """래퍼 사슬에서 IKActionEnv(joint_override가 있는 것)를 찾는다. OSC env면 None."""
-    while env is not None:
-        if "joint_override" in getattr(env, "__dict__", {}):
-            return env
-        env = getattr(env, "__dict__", {}).get("_env")
-    return None
-
-
 class SquareAssemblyOracle:
     """intervention_fn 계약(`(step, obs_raw) -> action | None`)을 그대로 따르는 오라클.
 
@@ -415,9 +404,6 @@ class SquareAssemblyOracle:
                  pos_cap=0.5, rot_cap=0.4, profile=None, blend=False,
                  align_peg=False, hover_dz=0.06, keep_grasp=False, avoid_peg=False, regrasp=False, joint_align=False, plan_grasp=False):
         self.raw = getattr(env, "env", env)
-        # IK 제어(관절 위치)면 관절 공간 경로를 IK를 거치지 않고 그대로 보낸다 — 손끝 delta로 넘기면 IKActionEnv가 지금 관절에서
-        # 다시 국소 IK를 풀어, 팔을 편 자세에서 넘겨받으면 팔꿈치 특이점에 갇혔다(2026-12-10, 지연 개입 6개 중 2개)
-        self._ik = _find_ik_env(env)
         self._from_pull = False   # 끌어와 내려놓고 연 참이다 → retreat(성공 판정용 높이 후퇴) 없이 바로 다시 판정
         self.carry_z = carry_z
         self.grasp_dz = grasp_dz
@@ -433,7 +419,7 @@ class SquareAssemblyOracle:
         self.avoid_peg = avoid_peg or regrasp
         self.regrasp = regrasp
         self.plan = plan_grasp and regrasp
-        self.joint_align = joint_align or self._ik is not None   # IK 제어면 관절 공간 경로가 그대로 실행되므로 늘 쓴다
+        self.joint_align = joint_align
         self._plan_sol = {}  # plan: 박스 geom → (그리퍼 자세 R, hover 관절각, 파지 관절각, 파지 거리)
         if self.plan:
             rb = self.raw.robots[0]
@@ -513,8 +499,7 @@ class SquareAssemblyOracle:
         손끝 자세를 OSC 목표로 준다. 해가 없으면 False(기존 손끝 직선 접근)."""
         if self._jq is None:
             sol = self._plan_sol.get(self._grasp_gid) if self.plan else None
-            self._jq = sol[1] if sol is not None else ik_pose(self.raw, hover, self._grasp_R(s), margin=_IK_JOINT_MARGIN,
-                                                              home_first=self._ik is not None)
+            self._jq = sol[1] if sol is not None else ik_pose(self.raw, hover, self._grasp_R(s), margin=_IK_JOINT_MARGIN)
             self._jq = False if self._jq is None else self._jq
             rb = self.raw.robots[0]
             self._jsp = self.raw.sim.data.qpos[rb._ref_joint_pos_indexes].copy()
@@ -523,8 +508,6 @@ class SquareAssemblyOracle:
         self._jsp = self._jsp + np.clip(self._jq - self._jsp, -_JOINT_STEP, _JOINT_STEP)
         if self.plan:
             self._ctrl.initial_joint = self._jsp.copy()
-        if self._ik is not None:
-            self._ik.joint_override = self._jsp.copy()
         p, R = fk_site(self.raw, self._jsp)
         if self.profile is not None:  # 손끝 프로파일 기준점은 따라오게 — 하강이 낡은 기준점에서 튀지 않게
             self._sp, self._sv = s["grip"].copy(), np.zeros(3)
