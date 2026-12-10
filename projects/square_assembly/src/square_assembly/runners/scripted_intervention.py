@@ -82,6 +82,7 @@ class ScriptedFailureIntervention:
         self._next_step = 0    # 지금 트리거하면 개입이 시작될 스텝(t_press)
         self._oracle_steps = 0
         self._delay_req = None
+        self._rewind_to = None   # [r]: 마지막 트리거 스텝 t_press로 되감고 지연을 새로 뽑는다
         self.delay_events = []
         self.delay_seed = int(np.random.SeedSequence().entropy % 2**32)
         self._rng = np.random.default_rng(self.delay_seed)
@@ -102,6 +103,30 @@ class ScriptedFailureIntervention:
         else:
             self._active = True
             self.num_triggers += 1
+
+    def retry(self):
+        """[r]: 넘겨받은(또는 지연 중인) 개입을 버리고 버튼 누른 시점 t_press로 되감는다(random_delay 전용).
+
+        같은 상태에서 오라클은 같은 결과를 내므로 t0가 아니라 t_press로 돌아가 d를 새로 뽑는다.
+        """
+        ev = [e for e in self.delay_events if e["status"] in ("taken", "pending")]
+        if self.random_delay and ev:
+            self._rewind_to = ev[-1]["t_press"]
+
+    def pop_rewind(self, step):
+        """make_recorder 계약: 되감을 스텝(없으면 None). 오라클·지연 상태도 t_press 시점으로 돌린다."""
+        t, self._rewind_to = self._rewind_to, None
+        if t is None or t >= step:
+            return None
+        for e in self.delay_events:
+            if e["status"] in ("taken", "pending"):
+                e["status"] = "retried"
+        self._delay_req, self._active, self._oracle_steps = None, False, 0
+        if hasattr(self.oracle, "reset"):
+            self.oracle.reset()
+        self._next_step = t
+        self.trigger()   # 같은 t_press에서 d를 새로 뽑는다
+        return t
 
     def should_end(self):
         # 오라클이 물리 엔진 끼임을 감지하면 더 돌릴 이유가 없다 — 수집 스크립트가 이 에피소드를 버리고 다시 돈다
@@ -146,6 +171,8 @@ class ScriptedFailureIntervention:
             self.trigger()
         elif key == self.quit_key:
             self._quit_requested = True
+        elif key == ord("r"):
+            self.retry()
 
     def render(self, frame):
         """render_fn 계약: 프레임을 화면에 띄우고 키 입력을 감지한다. False 반환 시 에피소드 종료.
@@ -163,6 +190,7 @@ class ScriptedFailureIntervention:
         cv2.putText(bgr, status, (8, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
         cv2.putText(
             bgr, f"[{chr(self.trigger_key)}]=let the script finish it  [{chr(self.quit_key)}]=give up"
+            + ("  [r]=retry from press" if self.random_delay else "")
             + ("  [u]=redo previous" if self.redo_label is not None else ""),
             (8, bgr.shape[0] - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1,
         )

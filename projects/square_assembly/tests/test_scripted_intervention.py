@@ -258,3 +258,28 @@ def test_redo_needs_previous_episode_and_enter_confirmation():
     assert interv.redo_requested and interv.should_end()
     interv.reset()
     assert not interv.redo_requested
+
+
+def test_retry_rewinds_to_press_and_redraws_delay():
+    interv, oracle = _make(random_delay=True, max_steps=100)
+    for t in range(10):
+        interv(t, {})
+    interv.trigger()                       # t_press = 10
+    t0 = interv.delay_events[-1]["t0"]
+    for t in range(10, t0 + 5):
+        interv(t, {})                      # 오라클이 넘겨받아 몇 스텝 몬다
+    interv._handle_key(ord("r"))
+    assert interv.pop_rewind(t0 + 5) == 10 and oracle.resets == 1
+    assert interv.pop_rewind(10) is None   # 요청은 한 번만
+    assert interv.delay_events[0]["status"] == "retried"
+    new = interv.delay_events[-1]
+    assert (new["t_press"], new["status"]) == (10, "pending")
+    assert interv(10, {}) is None or new["t0"] == 10   # 정책 구간부터 다시
+    assert interv.delay_record()["t_press"] == 10
+
+
+def test_retry_without_press_does_nothing():
+    interv, _ = _make(random_delay=True, max_steps=100)
+    interv(0, {})
+    interv._handle_key(ord("r"))
+    assert interv.pop_rewind(5) is None
