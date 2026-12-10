@@ -110,12 +110,13 @@ class ScriptedFailureIntervention:
         return self._delay_req is not None
 
     def retry(self):
-        """[r]: 넘겨받은(또는 지연 중인) 개입을 버리고 버튼 누른 시점 t_press로 되감는다(random_delay 전용).
+        """[r]: 넘겨받은 개입을 버리고 버튼 누른 시점 t_press로 되감는다(random_delay 전용).
 
         같은 상태에서 오라클은 같은 결과를 내므로 t0가 아니라 t_press로 돌아가 d를 새로 뽑는다.
         """
-        ev = [e for e in self.delay_events if e["status"] in ("taken", "pending")]
-        if self.random_delay and ev:
+        # 오라클이 넘겨받은 뒤에만 — 지연 중에 누르면 매번 t_press로 다시 돌아가 정책이 안 움직이는 것처럼 보였다(2026-12-10)
+        ev = [e for e in self.delay_events if e["status"] == "taken"]
+        if self.random_delay and self._active and ev:
             self._rewind_to = ev[-1]["t_press"]
 
     def pop_rewind(self, step):

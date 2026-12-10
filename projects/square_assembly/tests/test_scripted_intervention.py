@@ -295,3 +295,12 @@ def test_fast_forward_only_while_takeover_pending():
     for t in range(1, t0 + 1):
         interv(t, {})
     assert not interv.fast_forward          # 넘겨받은 뒤엔 다시 실시간
+
+
+def test_retry_ignored_while_takeover_pending():
+    interv, _ = _make(random_delay=True, max_steps=100)
+    for t in range(10):
+        interv(t, {})
+    interv.trigger()
+    interv._handle_key(ord("r"))
+    assert interv.pop_rewind(11) is None and interv.delay_events[-1]["status"] == "pending"
