@@ -502,6 +502,14 @@ def run(base_ckpt, episodes, max_steps, out, camera, trigger_key, quit_key,
         # --overwrite면 기존 파일을 비우고 처음부터("w").
         if overwrite and os.path.exists(out):
             print(f"--overwrite: 기존 {out}를 비우고 처음부터 모은다", flush=True)
+        if not overwrite and os.path.exists(out):
+            # 깨진 파일을 "a"로 열면 닫을 때 HDF5가 파일을 헤더 크기로 잘라 남은 데이터까지 지운다(2026-12-10 v2 29에피소드 유실) —
+            # 먼저 읽기 전용으로 열어 보고, 안 열리면 건드리지 않고 멈춘다
+            try:
+                with h5py.File(out, "r") as chk:
+                    list(chk.get("data", {}).keys())
+            except Exception as e:
+                raise RuntimeError(f"{out}이 깨져 열리지 않는다({e}) — 파일을 건드리지 않았다. 복사본을 떠 두고 다른 --out을 쓴다") from e
         with h5py.File(out, "w" if overwrite else "a") as f:
             data_grp = f.require_group("data")
             prev = data_grp.attrs.get("nut_yaw_exclude")
@@ -685,6 +693,8 @@ def run(base_ckpt, episodes, max_steps, out, camera, trigger_key, quit_key,
                     flush=True,
                 )
                 ep += 1
+                data_grp.attrs["total"] = total
+                f.flush()   # 에피소드마다 디스크에 — 프로세스가 비정상 종료돼도 저장한 에피소드는 남는다
 
             data_grp.attrs["total"] = total
     finally:
