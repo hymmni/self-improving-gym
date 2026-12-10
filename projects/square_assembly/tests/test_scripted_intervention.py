@@ -242,3 +242,19 @@ def test_oracle_step_cap_ends_episode():
         assert not interv.should_end()
         interv(t, {})
     assert interv.should_end()
+
+
+def test_redo_needs_previous_episode_and_enter_confirmation():
+    interv, _ = _make()
+    interv._handle_key(ord("u"))
+    assert not interv._confirm_redo            # 다시 모을 에피소드가 없다
+    interv.redo_label = "demo_3 (success, 200 steps)"
+    interv._handle_key(ord("u"))
+    interv._handle_key(ord("x"))               # 다른 키 = 취소
+    assert not interv.redo_requested and not interv._confirm_redo
+    interv._handle_key(ord("u"))
+    interv._handle_key(255)                    # 키 없음은 무시
+    interv._handle_key(13)
+    assert interv.redo_requested and interv.should_end()
+    interv.reset()
+    assert not interv.redo_requested

@@ -70,12 +70,14 @@ class ScriptedFailureIntervention:
         self.trigger_key = ord(trigger_key)
         self.quit_key = ord(quit_key)
         self.window_name = window_name
+        self.redo_label = None   # 다시 모을 수 있는 바로 전 에피소드 설명(수집기가 채움) — None이면 없음
         self.reset(reset_oracle=False)
 
     def reset(self, reset_oracle=True):
         """에피소드 시작마다 호출한다(collect_episode는 이 객체를 자동 리셋하지 않는다)."""
         self._active = False
         self._quit_requested = False
+        self._confirm_redo = self.redo_requested = False   # [u] → Enter: 바로 전 에피소드를 지우고 그 시작 상태에서 다시
         self.num_triggers = 0  # 진단/로그용
         self._next_step = 0    # 지금 트리거하면 개입이 시작될 스텝(t_press)
         self._oracle_steps = 0
@@ -104,7 +106,7 @@ class ScriptedFailureIntervention:
     def should_end(self):
         # 오라클이 물리 엔진 끼임을 감지하면 더 돌릴 이유가 없다 — 수집 스크립트가 이 에피소드를 버리고 다시 돈다
         over = self.oracle_max_steps is not None and self._oracle_steps >= self.oracle_max_steps
-        return self._quit_requested or over or bool(getattr(self.oracle, "glitch", False))
+        return self._quit_requested or self.redo_requested or over or bool(getattr(self.oracle, "glitch", False))
 
     def __call__(self, step, obs_raw):
         """intervention_fn 계약: action(ndarray) 또는 None(정책이 실행)."""
@@ -133,7 +135,13 @@ class ScriptedFailureIntervention:
 
     def _handle_key(self, key):
         """키 코드 -> 상태 갱신. cv2 의존 없이 테스트 가능하게 render()에서 분리."""
-        if key == self.trigger_key:
+        if self._confirm_redo and key != 255:   # 확인 대기 중: Enter면 다시 모으기, 다른 키는 취소
+            self._confirm_redo = False
+            self.redo_requested = key in (10, 13)
+            return
+        if key == ord("u") and self.redo_label is not None:
+            self._confirm_redo = True
+        elif key == self.trigger_key:
             self.trigger()
         elif key == self.quit_key:
             self._quit_requested = True
@@ -153,13 +161,17 @@ class ScriptedFailureIntervention:
         color = (0, 0, 255) if self._active else (0, 165, 255) if self._delay_req is not None else (0, 200, 0)
         cv2.putText(bgr, status, (8, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
         cv2.putText(
-            bgr, f"[{chr(self.trigger_key)}]=let the script finish it  [{chr(self.quit_key)}]=give up",
+            bgr, f"[{chr(self.trigger_key)}]=let the script finish it  [{chr(self.quit_key)}]=give up"
+            + ("  [u]=redo previous" if self.redo_label is not None else ""),
             (8, bgr.shape[0] - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1,
         )
+        if self._confirm_redo:
+            cv2.putText(bgr, f"Enter: delete {self.redo_label} and collect it again (other key: cancel)",
+                        (8, 52), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
         cv2.imshow(self.window_name, bgr)
 
         self._handle_key(cv2.waitKey(1) & 0xFF)
-        return not self._quit_requested
+        return not (self._quit_requested or self.redo_requested)
 
     def close(self):
         import cv2

@@ -55,6 +55,8 @@ mouse와 같은 Tk 창·키 조작을 쓰되 마우스는 무시하고 Quest 3S 
 `--nut-yaw-exclude LO HI`면 너트 초기 yaw에서 그 구간(도)을 빼고 나머지에서 뽑는다. 값은 hdf5(data.attrs)에 남고
 merge_demo_hdf5가 env_args.env_kwargs로 옮기므로 그 데이터로 학습한 정책의 학습 중 평가·eval·train_si도 같은 범위를 쓴다.
 
+기본(오라클) 모드에선 [u] → Enter로 바로 전에 저장한 에피소드를 지우고 그 시작 상태에서 다시 모은다(다른 키 = 취소).
+
 `--random-delay`: 기본(오라클) 모드에선 's'를 누른 스텝에서 같은 방식으로 지연을 뽑아 t0에 오라클(손잡이로만 꽂는 설정,
 900스텝 한도)에 넘긴다(다시 's' = 취소, [g] 없음, attrs intv_oracle=True). mouse/quest: Tab을 누른 스텝 t_press에서 d ~ U{0..max_steps−t_press−1}를 뽑아 t0 = t_press+d에
 넘겨받는다. 그동안 정책이 계속 몰고 화면엔 TAKEOVER PENDING만 뜬다(남은 시간은 안 보임). 지연 중 Tab을 다시 누르면 취소.
