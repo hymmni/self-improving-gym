@@ -361,7 +361,8 @@ def collect_episode(
             if success or done:
                 break
 
-            if control_fps > 0:
+            # intervention_fn.fast_forward(예: 지연 개입을 기다리는 중)면 페이싱 없이 최대 속도로 돌린다
+            if control_fps > 0 and not getattr(intervention_fn, "fast_forward", False):
                 remaining = 1.0 / control_fps - (time.time() - loop_start)
                 if remaining > 0:
                     time.sleep(remaining)

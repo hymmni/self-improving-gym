@@ -283,3 +283,15 @@ def test_retry_without_press_does_nothing():
     interv(0, {})
     interv._handle_key(ord("r"))
     assert interv.pop_rewind(5) is None
+
+
+def test_fast_forward_only_while_takeover_pending():
+    interv, _ = _make(random_delay=True, max_steps=100)
+    interv(0, {})
+    assert not interv.fast_forward
+    interv.trigger()
+    assert interv.fast_forward
+    t0 = interv.delay_events[-1]["t0"]
+    for t in range(1, t0 + 1):
+        interv(t, {})
+    assert not interv.fast_forward          # 넘겨받은 뒤엔 다시 실시간

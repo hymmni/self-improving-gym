@@ -104,6 +104,11 @@ class ScriptedFailureIntervention:
             self._active = True
             self.num_triggers += 1
 
+    @property
+    def fast_forward(self):
+        """지연 개입을 기다리는 동안은 collect_episode가 control_fps 페이싱을 건너뛴다(빨리감기)."""
+        return self._delay_req is not None
+
     def retry(self):
         """[r]: 넘겨받은(또는 지연 중인) 개입을 버리고 버튼 누른 시점 t_press로 되감는다(random_delay 전용).
 
