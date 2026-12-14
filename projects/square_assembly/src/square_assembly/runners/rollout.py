@@ -181,6 +181,8 @@ def rollout_policy(
             with torch.no_grad():
                 action_chunk = policy.predict_action_chunk(obs_batch)  # (1, Tp, Da), normalized, on device
             action_chunk = normalizer.unnormalize_action(action_chunk[0].cpu())  # (Tp, Da)
+            from square_assembly.runners.intervention_rollout import relative_to_world_chunk
+            action_chunk = torch.as_tensor(relative_to_world_chunk(policy, action_chunk.numpy(), obs_history[-1]))
 
             for t in range(action_horizon):
                 action = action_chunk[t].detach().cpu().numpy()

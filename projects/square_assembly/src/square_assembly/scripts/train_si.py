@@ -60,6 +60,8 @@ from square_assembly.factory import registry
 from square_assembly.policies.diffusion import ddpo as ddpo_module
 from square_assembly.policies.diffusion.dstg_reward import DstgReward, calibrate_threshold
 from square_assembly.policies.diffusion.vip_stg_reward import load_stg_reward
+from square_assembly.runners.diffusion_trainer import DiffusionTrainer
+from square_assembly.runners.intervention_rollout import relative_to_world_chunk
 from square_assembly.runners.rollout import _build_obs_batch, maybe_speed_up_inference
 from square_assembly.policies.diffusion import dppo as dppo_module
 from square_assembly.utils.checkpoints import load_epoch_checkpoint, load_run_config, save_run_config
@@ -166,10 +168,39 @@ def _episode_split(dataset, val_fraction, seed):
 
 # --------------------------------------------------------------------- 롤아웃
 
+def skip_episode(stg_rewards, env_success, hacky, hack_filter_threshold, drop_hacky):
+    """업데이트에서 뺄 에피소드 — 해킹형 실패(is_hack_failure) 또는 drop_hacky일 때 야매 성공.
+
+    밀집 보상만 쓰면(보너스 0) 야매도 예측기가 끝을 성공으로 읽어 진짜 성공만큼 리턴을 받는다. 그래서 학습에서 뺀다
+    (2026-11-22 사용자 결정 ③ — 억제도 강화도 하지 않음)."""
+    return bool(is_hack_failure(stg_rewards, env_success, 0.0, hack_filter_threshold) or (drop_hacky and hacky))
+
+
+def judge_success(env_success, grasp_parts, hacky_as_failure):
+    """(성공, 야매). 야매 = 환경 성공인데 성공 전 마지막 파지가 손잡이가 아님(branch_rollout.is_hacky와 같은 규칙).
+
+    사람 시연·개입·정책 단독 성공은 모두 손잡이를 쥐고 끝났고, 몸통 파지는 정책이 꼬인 상태를 혼자 수습할 때만
+    나왔다(2026-11-22 확인). hacky_as_failure면 실패로 친다(성공 보상 없음, 성공률에서도 빠짐) — 사용자 결정."""
+    from square_assembly.scripts.branch_rollout import is_hacky
+
+    hacky = is_hacky(env_success, grasp_parts)
+    return bool(env_success and not (hacky and hacky_as_failure)), hacky
+
+
+def _compact_obs(obs_batch, rgb_keys):
+    """결정 하나의 정책 입력(배치 1) -> CPU 저장본. 이미지는 uint8 — env 이미지는 k/255라 손실이 없다(인코더 미세조정 때 다시 펼친다)."""
+    return {k: ((v.clamp(0, 1) * 255).round().to(torch.uint8) if k in rgb_keys else v).cpu() for k, v in obs_batch.items()}
+
+
+def _stack_obs(stored, rgb_keys, device):
+    """_compact_obs 저장본 여러 개 -> 정책 입력 배치(이미지는 다시 0~1 float)."""
+    return {k: torch.cat([s[k] for s in stored]).to(device).float().div(255 if k in rgb_keys else 1) for k in stored[0]}
+
+
 def collect_episode_si(env, policy, ddpo_fns, dstg_reward, normalizer, obs_keys, rgb_keys,
                         obs_horizon, action_horizon, pred_horizon, action_dim, max_steps,
                         device, gamma, generator, termination, success_bonus=0.0, failure_penalty=0.0,
-                        zero_failure_dense=False, dense=True):
+                        zero_failure_dense=False, dense=True, hacky_as_failure=False, state_log=None, obs_log=None):
     """한 에피소드를 실제로 굴리고, 결정(청크)별 (global_cond, xs, R) 리스트를 반환한다.
 
     "결정" = predict_action_chunk 1회에 대응하는 `ddpo_fns.sample_with_trace` 1회 호출
@@ -186,13 +217,23 @@ def collect_episode_si(env, policy, ddpo_fns, dstg_reward, normalizer, obs_keys,
     """
     obs_raw = env.reset()
     obs_history = deque([obs_raw] * obs_horizon, maxlen=obs_horizon)
+    if hasattr(dstg_reward, "observe"):   # 긴 이력을 직접 들고 있는 보상(RvStgReward)에 매 프레임을 알린다
+        dstg_reward.reset()
+        if hasattr(dstg_reward, "bind_env"):   # sim 상태를 읽는 보상(StateStgReward) — 첫 observe 전에 묶어 리셋 직후 상태를 읽게 한다
+            dstg_reward.bind_env(env)
+        dstg_reward.observe(obs_raw)
 
     global_conds, xs_list, rewards = [], [], []
     n_env_steps = 0
     env_success = False  # 진단 전용(ground truth) — 학습 신호로 쓰지 않는다.
+    from square_assembly.scripts.branch_rollout import grasp_part, nut_state
+    track_grasp = hasattr(env.env, "nuts")   # NutAssembly만 손잡이/몸통이 있다
+    grasp_parts, nut_states = [], []
 
     while n_env_steps < max_steps:
         obs_batch = _build_obs_batch(obs_history, obs_keys, rgb_keys, normalizer, device, extra_obs_fn=None)
+        if obs_log is not None:
+            obs_log.append(_compact_obs(obs_batch, rgb_keys))
         with torch.no_grad():
             global_cond = policy.get_global_cond(obs_batch)  # (1, cond_dim)
             d_before = dstg_reward.d(obs_batch).item()
@@ -203,12 +244,19 @@ def collect_episode_si(env, policy, ddpo_fns, dstg_reward, normalizer, obs_keys,
             policy.unet, policy.inference_scheduler, global_cond, shape, device, generator=generator
         )
         action_chunk = normalizer.unnormalize_action(x_final[0].detach().cpu())  # (Tp, Da)
+        # 상대 궤적 정책이면 청크 시작 직전 관측(obs_history[-1])의 손끝 자세 기준 월드 목표로 바꾼다(아니면 그대로)
+        action_chunk = torch.as_tensor(relative_to_world_chunk(policy, action_chunk.numpy(), obs_history[-1]))
 
         for t in range(action_horizon):
             action = action_chunk[t].numpy()
             obs_raw, _reward, done, _info = env.step(action)
             obs_history.append(obs_raw)
+            if hasattr(dstg_reward, "observe"):
+                dstg_reward.observe(obs_raw)
             n_env_steps += 1
+            if track_grasp:
+                grasp_parts.append(grasp_part(env.env))
+                nut_states.append(nut_state(env.env))
             if env.is_success()["task"]:
                 env_success = True
             if env_success or done or n_env_steps >= max_steps:
@@ -231,11 +279,17 @@ def collect_episode_si(env, policy, ddpo_fns, dstg_reward, normalizer, obs_keys,
         if stop:
             break
 
+    env_success, hacky = judge_success(env_success, grasp_parts, hacky_as_failure)
+    if state_log is not None and nut_states:   # 실패 에피소드의 STG 진전이 실제 진전인지 보려는 끝 상태(진단 전용)
+        z = np.array([s[0] for s in nut_states])
+        state_log.append({"lift_max_cm": 100 * float(z.max() - z[0]), "peg_xy_end_cm": 100 * nut_states[-1][1],
+                          "eef_handle_end_cm": 100 * nut_states[-1][2], "grasp_end": grasp_parts[-1] or "none",
+                          "handle_ever": "handle" in grasp_parts})
     stg_rewards = np.asarray(rewards, dtype=np.float32)   # 종료 보상·0 처리 전 STG 보상(필터·출렁임 기록용)
     rewards = add_terminal_reward(rewards, env_success, success_bonus, failure_penalty, zero_failure_dense, dense)
     returns = compute_returns(rewards, gamma)
     decisions = list(zip(global_conds, xs_list, returns, rewards))
-    return decisions, env_success, n_env_steps, stg_rewards
+    return decisions, env_success, n_env_steps, stg_rewards, hacky
 
 
 # --------------------------------------------------------------------- 진단
@@ -290,11 +344,19 @@ def _save_checkpoint(policy, cfg, out_path, epoch, task_cfg, policy_cfg, policy_
 
 # ------------------------------------------------------------------------ main
 
-def _bind_sampler(eta, min_std):
+def _bind_sampler(eta, min_std, logp_min_std=None):
     """ddpo 함수들에 샘플러 설정(DDIM eta, 노이즈 하한)을 묶는다 — 롤아웃(`sample_with_trace`)과
-    업데이트(`step_logp*`)가 서로 다른 전이를 쓰면 로그확률이 조용히 틀리므로 한 곳에서만 정한다."""
-    return SimpleNamespace(**{name: partial(getattr(ddpo_module, name), eta=eta, min_std=min_std)
-                              for name in ("sample_with_trace", "step_logp", "step_logp_elem")})
+    업데이트(`step_logp*`)가 서로 다른 전이를 쓰면 로그확률이 조용히 틀리므로 한 곳에서만 정한다.
+
+    `logp_min_std`(None이면 `min_std`와 같음)는 로그확률 쪽 하한만 따로 둔다 — DPPO 원본의
+    min_sampling_denoising_std / min_logprob_denoising_std 분리. 샘플링 하한 0 + 로그확률 하한 0.1이면
+    롤아웃은 노이즈 없는 평가와 같은 분포로 돌고, 표준편차가 작은(또는 0인 마지막) 단계의 확률비는
+    0.1 가우시안으로 재서 수치가 안정된다(원본도 두 하한이 다를 때 잘림 보정 없이 이렇게 쓴다)."""
+    logp_min_std = min_std if logp_min_std is None else logp_min_std
+    fns = {"sample_with_trace": partial(ddpo_module.sample_with_trace, eta=eta, min_std=min_std)}
+    fns.update({name: partial(getattr(ddpo_module, name), eta=eta, min_std=logp_min_std)
+                for name in ("step_logp", "step_logp_elem")})
+    return SimpleNamespace(**fns)
 
 
 def _pair_logp_nograd(policy, ddpo_module, global_cond_all, xs_all, timesteps_all,
@@ -319,11 +381,14 @@ def _pair_logp_nograd(policy, ddpo_module, global_cond_all, xs_all, timesteps_al
 
 def _dppo_update(policy, ddpo_module, optimizer, critic, critic_optimizer, global_cond_all,
                  xs_all, rewards_all, ep_decision_counts, timesteps_all, n_pairs_per_decision,
-                 cfg, device, it):
+                 cfg, device, it, global_cond_fn=None):
     """DPPO 업데이트 — 한 배치를 cfg.update_epochs번 재사용한다.
 
     어드밴티지는 결정(=청크) 단위 GAE로 만들고, 한 결정의 디노이징 단계들은 그 값에 단계별
     할인만 곱해 나눠 갖는다(dppo.py 참고). 크리틱은 정책과 별도 옵티마이저로 같은 배치에서 학습한다.
+
+    global_cond_fn(결정 인덱스 배열) -> global_cond(그래디언트 흐름): 주면 정책 쪽 로그확률을 인코더를 다시 통과시켜 계산해
+    인코더까지 미세조정한다(DPPO 원본처럼 액터 전체). 이전 정책 로그확률과 크리틱 입력은 수집 때 저장한 global_cond 그대로다.
     """
     steps = dppo_module.denoising_step_filter(n_pairs_per_decision, cfg.get("ft_denoising_steps"))
     n_decisions = global_cond_all.shape[0]
@@ -333,9 +398,12 @@ def _dppo_update(policy, ddpo_module, optimizer, critic, critic_optimizer, globa
     discount, clip = dppo_module.denoising_weights(np.arange(len(steps)), len(steps), cfg.gamma_denoising,
                                                    cfg.clip_ratio, cfg.clip_ratio_base, cfg.clip_ratio_rate)
     horizon = cfg.policy.action_horizon   # 청크에서 실제 실행하는 앞쪽 스텝 수
+    # DPPO 원본(train_ppo_agent.py): 처음 n_critic_warmup_itr iteration은 크리틱만 배우고 정책은 그대로 둔다
+    # (원본 itr는 0부터, 우리 it는 1부터라 it <= n). 정책 쪽 로그확률 계산도 건너뛴다.
+    warmup = it <= cfg.get("n_critic_warmup_itr", 0)
 
-    logp_old = _pair_logp_nograd(policy, ddpo_module, global_cond_all, xs_all, timesteps_all,
-                                 j_idx, p_idx, cfg.logp_batch, device, horizon)
+    logp_old = None if warmup else _pair_logp_nograd(policy, ddpo_module, global_cond_all, xs_all, timesteps_all,
+                                                     j_idx, p_idx, cfg.logp_batch, device, horizon)
 
     # 결정별 V(o) -> 에피소드마다 끊어 GAE. 에피소드 경계를 무시하면 다음 에피소드의
     # 보상이 이번 에피소드 마지막 결정으로 새어든다.
@@ -369,13 +437,23 @@ def _dppo_update(policy, ddpo_module, optimizer, critic, critic_optimizer, globa
         perm = rng.permutation(len(j_idx))
         for start in range(0, len(perm), ppo_batch):
             mb = perm[start:start + ppo_batch]
+            if warmup:
+                losses.append(0.0); infos.append({})
+                if cfg.get("critic_per_minibatch"):
+                    infos[-1]["value_loss"] = critic_step(np.unique(j_idx[mb]))
+                continue
             optimizer.zero_grad()
             loss_sum, mb_infos = 0.0, []
             for c in range(0, len(mb), cfg.logp_batch):
                 sl = mb[c:c + cfg.logp_batch]
                 bj, bp, bk = j_idx[sl], p_idx[sl], k_idx[sl]
+                if global_cond_fn is not None:   # 결정마다 인코더를 한 번만 통과시켜 그 결정의 디노이징 쌍들이 나눠 쓴다
+                    uj, inv = np.unique(bj, return_inverse=True)
+                    cond_b = global_cond_fn(uj)[torch.as_tensor(inv, device=device)]
+                else:
+                    cond_b = global_cond_all[bj].to(device)
                 lp = dppo_module.reduce_logp(ddpo_module.step_logp_elem(
-                    policy.unet, policy.inference_scheduler, global_cond_all[bj].to(device),
+                    policy.unet, policy.inference_scheduler, cond_b,
                     xs_all[bj, bp].to(device), xs_all[bj, bp + 1].to(device),
                     timesteps_all[bp].to(device)), horizon)
                 adv_b = torch.as_tensor(adv_all[bj] * discount[bk], dtype=torch.float32, device=device)
@@ -384,8 +462,8 @@ def _dppo_update(policy, ddpo_module, optimizer, critic, critic_optimizer, globa
                 (loss * len(sl) / len(mb)).backward()   # 청크 평균 → 미니배치 평균
                 loss_sum += loss.item() * len(sl) / len(mb)
                 mb_infos.append((len(sl), info))
-            if cfg.get("max_grad_norm"):
-                torch.nn.utils.clip_grad_norm_(policy.unet.parameters(), cfg.max_grad_norm)
+            if cfg.get("max_grad_norm"):   # 인코더를 같이 학습하면 그 파라미터도 옵티마이저에 있다
+                torch.nn.utils.clip_grad_norm_([p for g in optimizer.param_groups for p in g["params"]], cfg.max_grad_norm)
             optimizer.step()
             losses.append(loss_sum)
             infos.append({k: sum(n * i[k] for n, i in mb_infos) / len(mb) for k in mb_infos[0][1]})
@@ -396,7 +474,7 @@ def _dppo_update(policy, ddpo_module, optimizer, critic, critic_optimizer, globa
             # 크리틱은 결정 단위라 쌍 단위보다 훨씬 작다 — epoch마다 전부 한 번에 돌린다.
             infos[-1]["value_loss"] = critic_step(np.arange(n_decisions))
 
-    agg = {k: float(np.mean([i[k] for i in infos if k in i])) for k in
+    agg = {k: float(np.mean(v)) if (v := [i[k] for i in infos if k in i]) else 0.0 for k in
            ("ratio_mean", "clip_frac", "approx_kl", "value_loss")}
     agg["adv_std"] = float(adv_all.std())
     return losses, agg
@@ -432,9 +510,11 @@ def main(cfg: DictConfig):
     maybe_speed_up_inference(policy, cfg.get("ddim_steps") or None, eta=cfg.get("ddim_eta", 1.0))
     eta = getattr(policy, "inference_step_kwargs", {}).get("eta", 1.0)
     min_std = cfg.get("min_denoising_std") if cfg.algo == "dppo" else None
+    logp_min_std = cfg.get("min_logprob_std") if cfg.algo == "dppo" else None
+    logp_floor = min_std if logp_min_std is None else logp_min_std   # 로그확률에 실제 쓰이는 하한
     if eta <= 0 and not min_std:
         raise ValueError("ddim_eta=0은 단계별 노이즈가 없어 로그확률이 정의되지 않는다 — eta>0으로 돌릴 것.")
-    ddpo_fns = _bind_sampler(eta, min_std)
+    ddpo_fns = _bind_sampler(eta, min_std, logp_min_std)
     policy.encoders.requires_grad_(False)  # 이중 안전판 — collect 단계는 이미 no_grad로 감싸고
     # global_cond를 detach해서 저장하므로 인코더로 그래디언트가 흐를 경로 자체가 없지만,
     # DstgPredictor(step 1)와 같은 원칙으로 명시적으로도 얼려둔다.
@@ -455,6 +535,7 @@ def main(cfg: DictConfig):
         hdf5_path=cfg.calib_hdf5_path, obs_keys=list(dict.fromkeys([*dstg_reward.obs_keys, *obs_keys])),
         obs_horizon=dstg_reward.obs_horizon, pred_horizon=1, normalizer=normalizer,
         rgb_keys=list(dict.fromkeys([*dstg_reward.rgb_keys, *rgb_keys])),
+        relative_action_scale=DiffusionTrainer._relative_scale(task_cfg),   # 상대 궤적 정책이면 액션이 10차원이라 정규화기와 맞춘다
     )
     _, val_idx, n_train_demos, n_val_demos = _episode_split(calib_dataset, cfg.calib_val_fraction, cfg.calib_split_seed)
 
@@ -488,7 +569,14 @@ def main(cfg: DictConfig):
 
     env = make_eval_env(task_cfg)
 
-    optimizer = torch.optim.Adam(policy.unet.parameters(), lr=cfg.lr)
+    finetune_encoder = bool(cfg.get("finetune_encoder", False))
+    if finetune_encoder:   # DPPO 원본처럼 액터 전체 — 인코더는 BC 때처럼 작은 학습률(encoder_lr_scale배). 보상이 인코더와 따로일 때만 안전하다
+        policy.encoders.requires_grad_(True)
+        optimizer = torch.optim.Adam([{"params": policy.unet.parameters()},
+                                      {"params": policy.encoders.parameters(), "lr": cfg.lr * cfg.get("encoder_lr_scale", 0.1)}],
+                                     lr=cfg.lr, foreach=False)   # foreach는 파라미터 전체 크기 임시 텐서를 만들어 12GB GPU에서 OOM(2026-12-02)
+    else:
+        optimizer = torch.optim.Adam(policy.unet.parameters(), lr=cfg.lr, foreach=False)
     critic = critic_optimizer = None
     if cfg.algo == "dppo":
         # cond_dim은 정책이 실제로 내놓는 global_cond에서 재는 게 확실하다 — 설정값을
@@ -498,14 +586,16 @@ def main(cfg: DictConfig):
         critic_optimizer = torch.optim.Adam(critic.parameters(), lr=cfg.value_lr)
         logger.info(f"DPPO: critic cond_dim={cond_dim} update_epochs={cfg.update_epochs} "
                     f"clip={cfg.clip_ratio_base}~{cfg.clip_ratio} gae_lambda={cfg.gae_lambda} "
-                    f"gamma_denoising={cfg.gamma_denoising} min_denoising_std={min_std} "
-                    f"ft_denoising_steps={cfg.get('ft_denoising_steps')}")
+                    f"gamma_denoising={cfg.gamma_denoising} min_denoising_std={min_std} min_logprob_std={logp_floor} "
+                    f"ft_denoising_steps={cfg.get('ft_denoising_steps')} "
+                    f"reward_scale_running={cfg.get('reward_scale_running')} n_critic_warmup_itr={cfg.get('n_critic_warmup_itr', 0)}")
+    reward_scaler = dppo_module.RunningRewardScaler(num_envs=1) if (cfg.algo == "dppo" and cfg.get("reward_scale_running")) else None
     generator = torch.Generator(device=device).manual_seed(cfg.seed0 + 1_000_000)
     env_seed_counter = cfg.seed0
 
     first_update_checked = False
-    # 노이즈 하한이 있으면 마지막 단계도 확률적이라 로그확률이 있다. 없으면 결정론적이라 뺀다.
-    n_pairs_per_decision = n_steps if min_std else n_steps - 1
+    # 로그확률 하한이 있으면 마지막 단계도 로그확률이 있다. 없으면 결정론적이라 뺀다.
+    n_pairs_per_decision = n_steps if logp_floor else n_steps - 1
     os.makedirs(os.path.dirname(cfg.out) or ".", exist_ok=True)
 
     best_succ_rate, best_R_mean, best_it = -1.0, -np.inf, None
@@ -527,35 +617,63 @@ def main(cfg: DictConfig):
             settings=wandb.Settings(disable_git=True),
             config={k: cfg.get(k) for k in (
                 "algo", "policy_ckpt", "dstg_ckpt", "iterations", "episodes_per_iter", "max_steps", "termination",
-                "lr", "gamma", "statistic", "advantage_norm", "ddim_steps", "ddim_eta", "min_denoising_std",
+                "lr", "gamma", "statistic", "advantage_norm", "ddim_steps", "ddim_eta", "min_denoising_std", "min_logprob_std",
                 "update_epochs", "clip_ratio", "clip_ratio_base", "gae_lambda", "value_lr", "logp_batch", "seed0",
                 "success_bonus", "failure_penalty", "hack_filter_threshold", "zero_failure_dense", "dense_reward",
+                "finetune_encoder", "encoder_lr_scale",
                 "ppo_batch", "critic_per_minibatch", "gamma_denoising", "clip_ratio_base", "critic_hidden")})
 
-    for it in range(1, cfg.iterations + 1):
+    # 이어 돌리기(2026-11-22 사용자 요청): iteration마다 si_resume_state.pt를 덮어쓴다. resume=true면 거기서 이어
+    # cfg.iterations(전체 목표 iteration 수)까지 돈다. 인코더는 얼려져 있어 UNet·크리틱·옵티마이저·보상 정규화·시드만 있으면 된다.
+    resume_path = os.path.join(os.path.dirname(cfg.out) or ".", "si_resume_state.pt")
+    start_it = 1
+    if cfg.get("resume", False):
+        st = torch.load(resume_path, map_location=device, weights_only=False)
+        policy.unet.load_state_dict(st["unet"])
+        optimizer.load_state_dict(st["optimizer"])
+        if critic is not None:
+            critic.load_state_dict(st["critic"])
+            critic_optimizer.load_state_dict(st["critic_optimizer"])
+        if reward_scaler is not None:
+            reward_scaler = st["reward_scaler"]
+        generator.set_state(st["generator"].cpu() if hasattr(st["generator"], "cpu") else st["generator"])
+        env_seed_counter, first_update_checked = st["env_seed_counter"], st["first_update_checked"]
+        best_succ_rate, best_R_mean, best_it = st["best"]
+        start_it = st["it"] + 1
+        logger.info(f"이어 돌리기: {resume_path} it={st['it']} -> it {start_it}..{cfg.iterations}")
+        print(f"이어 돌리기: it {start_it}..{cfg.iterations} ({resume_path})", flush=True)
+
+    for it in range(start_it, cfg.iterations + 1):
         t_iter_start = time.time()
 
         all_global_cond, all_xs, all_R, all_r = [], [], [], []
+        all_obs = []   # finetune_encoder일 때 결정별 정책 입력(_compact_obs)
         ep_lens, ep_decision_counts, ep_env_succ, ep_returns = [], [], [], []
         ep_filtered, upd_decision_counts = [], []   # 업데이트에서 뺀 에피소드(해킹형 실패), 남은 에피소드의 결정 수
         ep_stg_net, ep_stg_tv = [], []   # STG 보상 합(순 진전)과 |보상| 합(출렁임) — 종료 보상·0 처리 전
+        ep_end_state = []   # 에피소드 끝 시뮬 상태 요약(nut_state) — 진단 전용
+        ep_hacky = []   # 환경 성공인데 마지막 파지가 손잡이가 아닌 에피소드(hacky_as_failure면 실패로 셈)
 
         with torch.no_grad():
             for ep_i in range(cfg.episodes_per_iter):
                 np.random.seed(env_seed_counter)  # robosuite 초기 배치 시퀀스 고정(eval.py와 동일 방식)
                 env_seed_counter += 1
-                decisions, env_success, n_env_steps, stg_rewards = collect_episode_si(
+                decisions, env_success, n_env_steps, stg_rewards, hacky = collect_episode_si(
                     env, policy, ddpo_fns, dstg_reward, normalizer, obs_keys, rgb_keys,
                     policy_cfg.obs_horizon, policy_cfg.action_horizon, policy_cfg.pred_horizon,
                     task_cfg.action_dim, cfg.max_steps, device, cfg.gamma, generator, cfg.termination,
                     cfg.get("success_bonus", 0.0), cfg.get("failure_penalty", 0.0), cfg.get("zero_failure_dense", False),
-                    cfg.get("dense_reward", True),
+                    cfg.get("dense_reward", True), cfg.get("hacky_as_failure", False), state_log=ep_end_state,
+                    obs_log=(ep_obs := []) if finetune_encoder else None,
                 )
-                skip = is_hack_failure(stg_rewards, env_success, 0.0, cfg.get("hack_filter_threshold"))
+                ep_hacky.append(hacky)
+                skip = skip_episode(stg_rewards, env_success, hacky, cfg.get("hack_filter_threshold"), cfg.get("drop_hacky", False))
                 ep_filtered.append(skip)
                 ep_stg_net.append(float(stg_rewards.sum())); ep_stg_tv.append(float(np.abs(stg_rewards).sum()))
                 if not skip:
                     upd_decision_counts.append(len(decisions))
+                    if finetune_encoder:
+                        all_obs += ep_obs
                     for gc, xs, ret, rew in decisions:
                         all_global_cond.append(gc)
                         all_xs.append(xs)
@@ -568,7 +686,7 @@ def main(cfg: DictConfig):
                 print(f"  it={it} ep {ep_i + 1}/{cfg.episodes_per_iter}: steps={n_env_steps} "
                       f"decisions={len(decisions)} success={env_success}  "
                       f"누적 성공 {sum(ep_env_succ)}/{ep_i + 1} ({sum(ep_env_succ) / (ep_i + 1):.1%})"
-                      + ("  [해킹형 실패 — 업데이트에서 뺌]" if skip else ""), flush=True)
+                      + ("  [업데이트에서 뺌]" if skip else "") + ("  [야매]" if hacky else ""), flush=True)
 
         # 전부 걸러지면(해킹형 실패만) 업데이트 없이 통계·저장만 한다.
         global_cond_all = torch.stack(all_global_cond) if all_global_cond else None  # (N, cond_dim), CPU
@@ -588,10 +706,19 @@ def main(cfg: DictConfig):
             losses = [0.0]
             print(f"  it={it}: 모든 에피소드가 해킹형 실패라 업데이트를 건너뜀", flush=True)
         elif cfg.algo == "dppo":
+            rewards_upd = np.asarray(all_r, dtype=np.float32)
+            if reward_scaler is not None:   # DPPO 원본 reward_scale_running: 역방향 할인합의 이동 표준편차로 나눔
+                first = np.zeros(len(rewards_upd))
+                first[np.cumsum([0] + list(upd_decision_counts[:-1]))] = 1
+                rewards_upd = reward_scaler(rewards_upd[None], first[None])[0].astype(np.float32)
+            env.env.close(); torch.cuda.empty_cache()   # 업데이트 동안 렌더러(EGL) GPU 메모리를 비운다(12GB GPU OOM, 2026-12-02)
             losses, ppo_info = _dppo_update(
                 policy, ddpo_fns, optimizer, critic, critic_optimizer, global_cond_all,
-                xs_all, np.asarray(all_r, dtype=np.float32), upd_decision_counts,
-                timesteps_all, n_pairs_per_decision, cfg, device, it)
+                xs_all, rewards_upd, upd_decision_counts,
+                timesteps_all, n_pairs_per_decision, cfg, device, it,
+                global_cond_fn=(lambda js: policy.get_global_cond(_stack_obs([all_obs[j] for j in js], rgb_keys, device)))
+                if finetune_encoder else None)
+            torch.cuda.empty_cache(); env = make_eval_env(task_cfg)   # 업데이트가 잡아 둔 캐시를 돌려준 뒤 렌더러를 다시 만든다
             if not first_update_checked:
                 first_update_checked = True
         else:
@@ -640,7 +767,7 @@ def main(cfg: DictConfig):
             f"it={it:4d}  R_mean={R_all.mean():+8.4f}  |R|_mean={np.abs(R_all).mean():7.4f}  "
             f"env_succ_rate={n_env_succ / cfg.episodes_per_iter:5.1%}  "
             f"decisions_per_ep={np.mean(ep_decision_counts):5.1f}  ep_len_mean={np.mean(ep_lens):6.1f}  "
-            f"drift_L2={drift:7.4f}  loss={np.mean(losses):+9.5f}  filtered={sum(ep_filtered)}  time={iter_time:5.1f}s"
+            f"drift_L2={drift:7.4f}  loss={np.mean(losses):+9.5f}  filtered={sum(ep_filtered)}  hacky={sum(ep_hacky)}  time={iter_time:5.1f}s"
             + ("".join(f"  {k}={v:+.4f}" for k, v in ppo_info.items()) if ppo_info else "")
         )
         print(msg, flush=True)
@@ -660,6 +787,7 @@ def main(cfg: DictConfig):
             "ep_lens": ep_lens, "ep_env_succ": ep_env_succ, "ep_returns": ep_returns,
             "n_filtered": int(sum(ep_filtered)), "ep_filtered": ep_filtered,
             "ep_stg_net": ep_stg_net, "ep_stg_tv": ep_stg_tv,
+            "n_hacky": int(sum(ep_hacky)), "ep_hacky": ep_hacky, "ep_end_state": ep_end_state,
         }
         with open(stats_jsonl_path, "a") as f:
             f.write(json.dumps(stats_row) + "\n")
@@ -671,6 +799,14 @@ def main(cfg: DictConfig):
                 f"it={it}: 리턴 또는 드리프트가 비유한(NaN/inf)이 됐다 — 중단. "
                 f"R_all finite={np.isfinite(R_all).all()}  drift={drift}"
             )
+
+        torch.save({"it": it, "unet": policy.unet.state_dict(), "optimizer": optimizer.state_dict(),
+                    "critic": critic.state_dict() if critic is not None else None,
+                    "critic_optimizer": critic_optimizer.state_dict() if critic_optimizer is not None else None,
+                    "reward_scaler": reward_scaler, "generator": generator.get_state(),
+                    "env_seed_counter": env_seed_counter, "first_update_checked": first_update_checked,
+                    "best": (best_succ_rate, best_R_mean, best_it)}, resume_path + ".tmp")
+        os.replace(resume_path + ".tmp", resume_path)   # 저장 도중 죽어도 이전 상태가 남는다
 
         if cfg.get("save_every") and it % cfg.save_every == 0:   # 중간 정책(끝·best만 남으면 경과를 못 본다)
             _save_checkpoint(policy, cfg, cfg.out.replace(".pt", f"_it{it}.pt"), it, task_cfg, policy_cfg, policy_name,

@@ -29,7 +29,7 @@ def _build_diffusion_lowdim(task_cfg, policy_cfg):
 
 @registry.register_policy("diffusion")
 def _build_diffusion(task_cfg, policy_cfg):
-    return DiffusionPolicyImage(
+    policy = DiffusionPolicyImage(
         rgb_keys=task_cfg.rgb_keys,
         lowdim_keys=task_cfg.lowdim_keys,
         obs_dims=task_cfg.obs_dims,
@@ -51,6 +51,9 @@ def _build_diffusion(task_cfg, policy_cfg):
         num_stages=task_cfg.get("num_stages", None),
         stage_embed_dim=policy_cfg.get("stage_embed_dim", 32),
     )
+    # 청크 예측 뒤 relative_to_world_chunk가 이 표시를 보고 상대 궤적을 월드 목표로 바꾼다
+    policy.relative_action = bool(task_cfg.get("relative_action", False))
+    return policy
 
 
 @registry.register_policy("diffusion_stg")

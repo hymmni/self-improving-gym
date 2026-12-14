@@ -210,3 +210,97 @@ def test_rot_delta_to_turns_toward_any_target_frame():
     action, angle = rot_delta_to(_DOWN_X, tilt @ _DOWN_X, 1.0)
     assert abs(angle - t) < 1e-6
     np.testing.assert_allclose(action, [0, t / 0.5, 0], atol=1e-9)   # y축 회전, OSC 스케일 0.5rad
+
+
+def test_random_delay_hands_over_at_drawn_step_and_records_it():
+    interv, oracle = _make(random_delay=True, max_steps=100)
+    for t in range(10):
+        assert interv(t, {}) is None
+    interv.trigger()                       # t_press = 10
+    t0 = interv.delay_events[-1]["t0"]
+    assert 10 <= t0 < 100
+    for t in range(10, t0):
+        assert interv(t, {}) is None       # 지연 중엔 정책이 몬다
+    assert interv(t0, {}) is not None and oracle.calls == 1
+    rec = interv.delay_record()
+    assert (rec["t_press"], rec["t0"], rec["ended_during_delay"]) == (10, t0, False)
+
+
+def test_random_delay_second_press_cancels():
+    interv, _ = _make(random_delay=True, max_steps=100)
+    interv(0, {})
+    interv.trigger()
+    interv.trigger()
+    assert all(interv(t, {}) is None for t in range(1, 200))
+    assert interv.delay_record()["t0"] == -1 and interv.delay_events[0]["status"] == "cancelled"
+
+
+def test_oracle_step_cap_ends_episode():
+    interv, _ = _make(oracle_max_steps=3)
+    interv.trigger()
+    for t in range(3):
+        assert not interv.should_end()
+        interv(t, {})
+    assert interv.should_end()
+
+
+def test_redo_needs_previous_episode_and_enter_confirmation():
+    interv, _ = _make()
+    interv._handle_key(ord("u"))
+    assert not interv._confirm_redo            # 다시 모을 에피소드가 없다
+    interv.redo_label = "demo_3 (success, 200 steps)"
+    interv._handle_key(ord("u"))
+    interv._handle_key(ord("x"))               # 다른 키 = 취소
+    assert not interv.redo_requested and not interv._confirm_redo
+    interv._handle_key(ord("u"))
+    interv._handle_key(255)                    # 키 없음은 무시
+    interv._handle_key(13)
+    assert interv.redo_requested and interv.should_end()
+    interv.reset()
+    assert not interv.redo_requested
+
+
+def test_retry_rewinds_to_press_and_redraws_delay():
+    interv, oracle = _make(random_delay=True, max_steps=100)
+    for t in range(10):
+        interv(t, {})
+    interv.trigger()                       # t_press = 10
+    t0 = interv.delay_events[-1]["t0"]
+    for t in range(10, t0 + 5):
+        interv(t, {})                      # 오라클이 넘겨받아 몇 스텝 몬다
+    interv._handle_key(ord("r"))
+    assert interv.pop_rewind(t0 + 5) == 10 and oracle.resets == 1
+    assert interv.pop_rewind(10) is None   # 요청은 한 번만
+    assert interv.delay_events[0]["status"] == "retried"
+    new = interv.delay_events[-1]
+    assert (new["t_press"], new["status"]) == (10, "pending")
+    assert interv(10, {}) is None or new["t0"] == 10   # 정책 구간부터 다시
+    assert interv.delay_record()["t_press"] == 10
+
+
+def test_retry_without_press_does_nothing():
+    interv, _ = _make(random_delay=True, max_steps=100)
+    interv(0, {})
+    interv._handle_key(ord("r"))
+    assert interv.pop_rewind(5) is None
+
+
+def test_fast_forward_only_while_takeover_pending():
+    interv, _ = _make(random_delay=True, max_steps=100)
+    interv(0, {})
+    assert not interv.fast_forward
+    interv.trigger()
+    assert interv.fast_forward
+    t0 = interv.delay_events[-1]["t0"]
+    for t in range(1, t0 + 1):
+        interv(t, {})
+    assert not interv.fast_forward          # 넘겨받은 뒤엔 다시 실시간
+
+
+def test_retry_ignored_while_takeover_pending():
+    interv, _ = _make(random_delay=True, max_steps=100)
+    for t in range(10):
+        interv(t, {})
+    interv.trigger()
+    interv._handle_key(ord("r"))
+    assert interv.pop_rewind(11) is None and interv.delay_events[-1]["status"] == "pending"

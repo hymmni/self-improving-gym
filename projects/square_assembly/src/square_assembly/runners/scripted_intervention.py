@@ -20,6 +20,8 @@ collect_episode(runners/intervention_rollout.py)의 세 콜백 계약에 이 클
 -> env.step -> render_fn) 그대로다.
 """
 
+import json
+
 import numpy as np
 
 
@@ -52,46 +54,131 @@ class ScriptedFailureIntervention:
         trigger_key (str): 오라클에 넘기는 키(기본 "s").
         quit_key (str): 에피소드 포기 키(기본 "q").
         window_name (str): cv2 창 이름.
+        random_delay (bool): 트리거 스텝 t_press에서 d ~ U{0..max_steps−t_press−1}를 뽑아 t0 = t_press+d에 넘긴다
+            (그동안 정책이 계속 몬다, 지연 중 다시 누르면 취소). 기록 형식은 MouseTeleopIntervention.delay_record와 같다.
+        max_steps (int | None): random_delay의 정책 스텝 한도.
+        oracle_max_steps (int | None): 넘겨받은 뒤 오라클 스텝 한도(넘으면 should_end) — 지연 수집은 정책 구간에만
+            max_steps가 걸려서 오라클이 못 끝내면 끝없이 돈다.
     """
 
-    def __init__(self, oracle, trigger_key="s", quit_key="q", window_name="rollout"):
+    def __init__(self, oracle, trigger_key="s", quit_key="q", window_name="rollout",
+                 random_delay=False, max_steps=None, oracle_max_steps=None):
+        if random_delay and max_steps is None:
+            raise ValueError("random_delay는 max_steps가 있어야 한다 — 지연을 남은 스텝 안에서 뽑는다")
+        self.random_delay, self.max_steps, self.oracle_max_steps = random_delay, max_steps, oracle_max_steps
         self.oracle = oracle
         self.trigger_key = ord(trigger_key)
         self.quit_key = ord(quit_key)
         self.window_name = window_name
-        self._active = False
-        self._quit_requested = False
-        self.num_triggers = 0  # 진단/로그용
+        self.redo_label = None   # 다시 모을 수 있는 바로 전 에피소드 설명(수집기가 채움) — None이면 없음
+        self.reset(reset_oracle=False)
 
-    def reset(self):
+    def reset(self, reset_oracle=True):
         """에피소드 시작마다 호출한다(collect_episode는 이 객체를 자동 리셋하지 않는다)."""
         self._active = False
         self._quit_requested = False
-        self.num_triggers = 0
-        if hasattr(self.oracle, "reset"):
+        self._confirm_redo = self.redo_requested = False   # [u] → Enter: 바로 전 에피소드를 지우고 그 시작 상태에서 다시
+        self.num_triggers = 0  # 진단/로그용
+        self._next_step = 0    # 지금 트리거하면 개입이 시작될 스텝(t_press)
+        self._oracle_steps = 0
+        self._delay_req = None
+        self._rewind_to = None   # [r]: 마지막 트리거 스텝 t_press로 되감고 지연을 새로 뽑는다
+        self.delay_events = []
+        self.delay_seed = int(np.random.SeedSequence().entropy % 2**32)
+        self._rng = np.random.default_rng(self.delay_seed)
+        if reset_oracle and hasattr(self.oracle, "reset"):
             self.oracle.reset()
 
     def trigger(self):
-        if not self._active:
+        if self._active:
+            return
+        if self._delay_req is not None:   # 지연 중 다시 누르면 취소
+            self._delay_req["status"], self._delay_req = "cancelled", None
+            return
+        if self.random_delay:
+            t, R = self._next_step, max(1, self.max_steps - self._next_step)
+            d = int(self._rng.integers(0, R))
+            self._delay_req = {"t_press": t, "d": d, "t0": t + d, "max_delay": R - 1, "status": "pending"}
+            self.delay_events.append(self._delay_req)
+        else:
             self._active = True
             self.num_triggers += 1
 
+    @property
+    def fast_forward(self):
+        """지연 개입을 기다리는 동안은 collect_episode가 control_fps 페이싱을 건너뛴다(빨리감기)."""
+        return self._delay_req is not None
+
+    def retry(self):
+        """[r]: 넘겨받은 개입을 버리고 버튼 누른 시점 t_press로 되감는다(random_delay 전용).
+
+        같은 상태에서 오라클은 같은 결과를 내므로 t0가 아니라 t_press로 돌아가 d를 새로 뽑는다.
+        """
+        # 오라클이 넘겨받은 뒤에만 — 지연 중에 누르면 매번 t_press로 다시 돌아가 정책이 안 움직이는 것처럼 보였다(2026-12-10)
+        ev = [e for e in self.delay_events if e["status"] == "taken"]
+        if self.random_delay and self._active and ev:
+            self._rewind_to = ev[-1]["t_press"]
+
+    def pop_rewind(self, step):
+        """make_recorder 계약: 되감을 스텝(없으면 None). 오라클·지연 상태도 t_press 시점으로 돌린다."""
+        t, self._rewind_to = self._rewind_to, None
+        if t is None or t >= step:
+            return None
+        for e in self.delay_events:
+            if e["status"] in ("taken", "pending"):
+                e["status"] = "retried"
+        self._delay_req, self._active, self._oracle_steps = None, False, 0
+        if hasattr(self.oracle, "reset"):
+            self.oracle.reset()
+        self._next_step = t
+        self.trigger()   # 같은 t_press에서 d를 새로 뽑는다
+        return t
+
     def should_end(self):
         # 오라클이 물리 엔진 끼임을 감지하면 더 돌릴 이유가 없다 — 수집 스크립트가 이 에피소드를 버리고 다시 돈다
-        return self._quit_requested or bool(getattr(self.oracle, "glitch", False))
+        over = self.oracle_max_steps is not None and self._oracle_steps >= self.oracle_max_steps
+        gave_up = getattr(self.oracle, "phase", None) == "give_up"   # 너트에 팔이 닿지 않는다 — 기다려도 안 움직인다
+        return self._quit_requested or self.redo_requested or over or gave_up or bool(getattr(self.oracle, "glitch", False))
 
     def __call__(self, step, obs_raw):
         """intervention_fn 계약: action(ndarray) 또는 None(정책이 실행)."""
+        self._next_step = step + 1
+        if self._delay_req is not None and step >= self._delay_req["t0"]:   # 지연이 끝났다 — 넘긴다
+            self._delay_req["status"], self._delay_req = "taken", None
+            self._active = True
+            self.num_triggers += 1
         if not self._active:
             return None
+        self._oracle_steps += 1
         return self.oracle(step, obs_raw)
+
+    def delay_record(self):
+        """에피소드 attrs로 남길 랜덤 지연 기록(MouseTeleopIntervention.delay_record와 같은 키, t_force는 늘 -1)."""
+        ev = [e for e in self.delay_events if e["status"] in ("taken", "pending")]
+        last = ev[-1] if ev else None
+        return {
+            "intv_random_delay": True, "intv_oracle": True, "delay_seed": self.delay_seed,
+            "t_press": last["t_press"] if last else -1, "delay_d": last["d"] if last else -1,
+            "max_delay": last["max_delay"] if last else -1,
+            "t0": last["t0"] if last and last["status"] == "taken" else -1,
+            "ended_during_delay": bool(last and last["status"] == "pending"),
+            "t_force": -1, "delay_events": json.dumps(self.delay_events),
+        }
 
     def _handle_key(self, key):
         """키 코드 -> 상태 갱신. cv2 의존 없이 테스트 가능하게 render()에서 분리."""
-        if key == self.trigger_key:
+        if self._confirm_redo and key != 255:   # 확인 대기 중: Enter면 다시 모으기, 다른 키는 취소
+            self._confirm_redo = False
+            self.redo_requested = key in (10, 13)
+            return
+        if key == ord("u") and self.redo_label is not None:
+            self._confirm_redo = True
+        elif key == self.trigger_key:
             self.trigger()
         elif key == self.quit_key:
             self._quit_requested = True
+        elif key == ord("r"):
+            self.retry()
 
     def render(self, frame):
         """render_fn 계약: 프레임을 화면에 띄우고 키 입력을 감지한다. False 반환 시 에피소드 종료.
@@ -103,17 +190,23 @@ class ScriptedFailureIntervention:
 
         bgr = np.ascontiguousarray(np.asarray(frame)[:, :, ::-1])
 
-        status = f"ORACLE:{getattr(self.oracle, 'phase', '?')}" if self._active else "policy"
-        color = (0, 0, 255) if self._active else (0, 200, 0)
+        status = (f"ORACLE:{getattr(self.oracle, 'phase', '?')}" if self._active
+                  else "TAKEOVER PENDING" if self._delay_req is not None else "policy")   # 남은 지연은 안 보여 준다
+        color = (0, 0, 255) if self._active else (0, 165, 255) if self._delay_req is not None else (0, 200, 0)
         cv2.putText(bgr, status, (8, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
         cv2.putText(
-            bgr, f"[{chr(self.trigger_key)}]=let the script finish it  [{chr(self.quit_key)}]=give up",
+            bgr, f"[{chr(self.trigger_key)}]=let the script finish it  [{chr(self.quit_key)}]=give up"
+            + ("  [r]=retry from press" if self.random_delay else "")
+            + ("  [u]=redo previous" if self.redo_label is not None else ""),
             (8, bgr.shape[0] - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1,
         )
+        if self._confirm_redo:
+            cv2.putText(bgr, f"Enter: delete {self.redo_label} and collect it again (other key: cancel)",
+                        (8, 52), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
         cv2.imshow(self.window_name, bgr)
 
         self._handle_key(cv2.waitKey(1) & 0xFF)
-        return not self._quit_requested
+        return not (self._quit_requested or self.redo_requested)
 
     def close(self):
         import cv2

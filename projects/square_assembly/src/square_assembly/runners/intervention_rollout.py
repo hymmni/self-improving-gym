@@ -43,7 +43,19 @@ def _predict_chunk(policy, normalizer, obs_history, obs_keys, device, rgb_keys=(
     obs_batch = _build_obs_batch(obs_history, obs_keys, rgb_keys, normalizer, device, extra_obs_fn=None)
     chunk = policy.predict_action_chunk(obs_batch)  # (1, Tp, Da), normalized, on device
     chunk = normalizer.unnormalize_action(chunk[0].cpu())  # (Tp, Da), CPU
-    return chunk.detach().numpy()
+    return relative_to_world_chunk(policy, chunk.detach().numpy(), obs_history[-1])
+
+
+def relative_to_world_chunk(policy, chunk, obs_raw):
+    """상대 궤적 정책(policy.relative_action)이면 청크 시작 손끝 자세(obs_raw) 기준으로 월드 목표(10차원)로 바꾼다 —
+    청크 전체가 같은 기준점이라 열린 루프 실행 중 추종 오차가 쌓이지 않는다. env는 AbsRot6dActionEnv(make_eval_env)."""
+    if not getattr(policy, "relative_action", False):
+        return chunk
+    from scipy.spatial.transform import Rotation
+
+    from square_assembly.utils.relative_action import from_relative
+    R0 = Rotation.from_quat(np.asarray(obs_raw["robot0_eef_quat"], dtype=np.float64)).as_matrix()
+    return from_relative(np.asarray(obs_raw["robot0_eef_pos"], dtype=np.float64), R0, chunk).astype(np.float32)
 
 
 def _start_async_inference(predict_fn, obs_horizon, merger_name, te_coeff):
@@ -349,7 +361,8 @@ def collect_episode(
             if success or done:
                 break
 
-            if control_fps > 0:
+            # intervention_fn.fast_forward(예: 지연 개입을 기다리는 중)면 페이싱 없이 최대 속도로 돌린다
+            if control_fps > 0 and not getattr(intervention_fn, "fast_forward", False):
                 remaining = 1.0 / control_fps - (time.time() - loop_start)
                 if remaining > 0:
                     time.sleep(remaining)

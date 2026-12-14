@@ -26,6 +26,27 @@ def nut_yaw_deg(rs_env):
     return float(np.degrees(np.arctan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))))
 
 
+MAX_NUT_TILT_DEG = 30   # 성공 판정의 너트 기울기 상한 — 실제 성공 341개는 모두 17° 이하(2026-11-22 확인)
+
+
+def nut_tilt_deg(rs_env):
+    """robosuite NutAssembly env의 (첫) 너트가 수평에서 기운 각도(도) — 0이면 누워 있다."""
+    R = rs_env.sim.data.body_xmat[rs_env.sim.model.body_name2id(rs_env.nuts[0].root_body)].reshape(3, 3)
+    return float(np.degrees(np.arccos(min(1.0, abs(R[2, 2])))))
+
+
+def _require_flat_nut(env):
+    """NutAssembly 성공 판정에 '너트가 누워 있음(기울기 ≤ MAX_NUT_TILT_DEG)'을 더한다.
+
+    robosuite on_peg는 너트 중심의 위치만 봐서, 기둥 옆에 세워진 너트도 성공으로 쳤다(turn30 branch_t0 demo_33).
+    env.is_success()·_check_success()를 부르는 모든 곳(RL·평가·수집)이 이 판정을 쓴다."""
+    rs = env.env
+    if not hasattr(rs, "nuts"):
+        return
+    check = rs._check_success
+    rs._check_success = lambda: bool(check()) and nut_tilt_deg(rs) <= MAX_NUT_TILT_DEG
+
+
 def _exclude_nut_yaw(env, exclude_deg):
     """NutAssembly 너트 초기 yaw에서 [lo, hi]도 구간을 빼고 나머지에서 균등하게 뽑는다.
 
@@ -76,6 +97,7 @@ def make_lowdim_env(env_name, robots, obs_keys, render=False, renderer="mjviewer
         **kwargs,
     )
     _exclude_nut_yaw(env, nut_yaw_exclude)
+    _require_flat_nut(env)
     if render:
         env.env.has_renderer = True
         env.env.renderer = renderer
@@ -90,6 +112,112 @@ def rot6d_to_matrix(d6):
     return np.stack([b1, b2, np.cross(b1, b2)])
 
 
+IK_ACTION_SCALE = np.array([0.05, 0.05, 0.05, 0.5, 0.5, 0.5])  # OSC_POSE output_max와 같은 뜻(액션 1.0 = 5cm, 0.5rad)
+
+
+def is_ik_controller(controller_configs):
+    """env_kwargs.controller_configs가 IKActionEnv용(관절 위치, 절대 입력)인가."""
+    right = ((controller_configs or {}).get("body_parts") or {}).get("right") or {}
+    return right.get("type") == "JOINT_POSITION" and right.get("input_type") == "absolute"
+
+
+def ik_controller_config(kp=300.0):
+    """IKActionEnv용 팔 제어기 설정(robosuite BASIC composite의 right 파트): 관절 위치, 절대 입력, 임계 감쇠.
+    kp 300(kp_limits 상한): 오라클 5회에서 한 스텝 추종 오차 평균 10mm(kp 150은 13mm, OSC 14mm), 5/5 성공(2026-12-08)."""
+    return {"type": "JOINT_POSITION", "input_type": "absolute", "input_max": 1, "input_min": -1, "output_max": 0.05,
+            "output_min": -0.05, "kp": kp, "damping_ratio": 1, "impedance_mode": "fixed", "kp_limits": [0, 300],
+            "damping_ratio_limits": [0, 10], "qpos_limits": None, "interpolation": None, "ramp_ratio": 0.2,
+            "gripper": {"type": "GRIP"}}
+
+
+class IKActionEnv:
+    """OSC delta와 같은 뜻의 7차원 손끝 액션을 IK로 관절 목표로 바꿔 관절 위치 제어기(절대 입력)에 넘긴다(2026-12-08).
+
+    목표 = 지금 grip site 위치 + IK_ACTION_SCALE[:3]·a[:3], 회전 R(IK_ACTION_SCALE[3:]·a[3:6])·지금 회전 — OSC_POSE
+    (goal_update_mode="achieved", world 기준)와 같은 식이라 오라클·텔레옵·데이터 형식·상대 궤적 변환을 그대로 쓴다. 다른 점은
+    따라가는 방식: OSC는 손끝 임피던스(kp 150)라 목표의 1/4쯤만 가고 남는 1자유도(팔 모양)는 약한 영공간으로 흘렀다. 여기서는
+    지금 관절각에서 출발한 감쇠 최소제곱 IK(관절 한계 _MARGIN 안)가 관절 목표를 정하고, 관절 PD가 그 관절각을 따라간다 — UMI가
+    실제 로봇에서 쓰는 방식(손끝 목표 → IK → 관절 위치 제어)과 같다. 지금 자세에서 풀므로 팔 모양은 이어진다.
+    """
+
+    _MARGIN = 0.02   # rad — 관절 한계에서 이만큼 안쪽
+    _ITERS = 50
+    # 팔꿈치(j4) 상한. 완전히 편 팔꿈치(한계 −0.07)는 특이점이라, 거기 닿으면 지금 관절에서 푸는 IK가 팔꿈치를 다시 굽히지 못하고
+    # 남은 오차를 손목이 떠맡아 꼬였다(2026-12-10 지연 개입 6개 중 2개). 영공간 한계 회피는 소용없다 — 손끝을 고정한 채 움직일 수
+    # 있는 방향은 팔꿈치 회전(swivel)뿐이라 굽힘이 들어 있지 않다. 시연 115개(최대 −0.39)·정책 롤아웃(최대 −0.40)은 이 안이다.
+    _ELBOW_MAX = -0.3
+    _SLOW_DQ = 0.03   # rad/스텝 — 못 푼 스텝의 관절 이동 상한(정상 스텝은 0.15까지)
+    _POSTURE_K = 0.0  # 스텝마다 기본 자세(init_qpos)까지 영공간 거리의 이 비율만큼 당긴다. 0이면 끔(값은 비교 실험 뒤 정한다)
+    _POS_TOL = 0.03   # m — IK 해의 손끝이 목표에서 이보다 멀면 못 푼 것으로 본다(돌진한 해는 9~28cm, 1cm로 두면 정상 시연도 걸렸다)
+
+    def __init__(self, env):
+        self._env = env
+        self.action_scale = IK_ACTION_SCALE
+        self._d = None
+
+    def __getattr__(self, name):
+        return getattr(self._env, name)
+
+    @property
+    def action_dimension(self):
+        return 7
+
+    def joint_target(self, action):
+        """7차원 손끝 액션 → 팔 관절 목표(7). sim 복사본에서 풀어 실제 sim은 건드리지 않는다."""
+        import mujoco
+        from scipy.spatial.transform import Rotation
+
+        from square_assembly.runners.square_oracle import _ik_solve
+
+        raw = self._env.env
+        m, d0 = raw.sim.model._model, raw.sim.data._data
+        robot = raw.robots[0]
+        site = robot.eef_site_id[robot.arms[0]]
+        qi, vi = np.asarray(robot._ref_joint_pos_indexes), np.asarray(robot._ref_joint_vel_indexes)
+        lo, hi = m.jnt_range[np.asarray(robot._ref_joint_indexes)].T
+        hi = hi.copy()
+        hi[3] = min(hi[3], self._ELBOW_MAX + self._MARGIN)
+        if self._d is None or self._d.model is not m:
+            self._d = mujoco.MjData(m)
+        d = self._d
+        a = np.asarray(action, dtype=np.float64)
+        q0 = np.clip(d0.qpos[qi], lo + self._MARGIN, hi - self._MARGIN)
+        if self._POSTURE_K > 0:
+            # 남는 자유도(팔꿈치 swivel)를 로봇 기본 자세 쪽으로 — 손끝은 1차 근사로 그대로 두고 영공간으로만 당긴다.
+            # 지금 관절에서 가장 가까운 해만 고르면 팔 모양이 스텝마다 흘러 꼬였다(2026-12-14 사용자)
+            d.qpos[:] = d0.qpos
+            d.qpos[qi] = q0
+            mujoco.mj_kinematics(m, d)
+            mujoco.mj_comPos(m, d)
+            jp, jr = np.zeros((3, m.nv)), np.zeros((3, m.nv))
+            mujoco.mj_jacSite(m, d, jp, jr, site)
+            J = np.vstack([jp[:, vi], jr[:, vi]])
+            N = np.eye(len(qi)) - np.linalg.pinv(J) @ J
+            q0 = np.clip(q0 + N @ (self._POSTURE_K * (np.asarray(robot.init_qpos) - q0)), lo + self._MARGIN, hi - self._MARGIN)
+        # IK가 못 풀면(관절 한계에 막힌 채 손목을 크게 돌리라 할 때) 목표에서 20cm 떨어진 해를 내고, 관절 PD가 그쪽으로
+        # 팔을 확 끌어 돌진했다(2026-12-10 기댄 너트 개입). 한 스텝 목표를 절반씩 줄여 다시 풀고, 끝내 못 풀면 처음 해 쪽으로
+        # 관절당 _SLOW_DQ만 간다 — 제자리에 두면 오라클이 그 자세에 갇혔다(156개 중 6개 더 실패).
+        first = None
+        for frac in (1.0, 0.5, 0.25):
+            p = d0.site_xpos[site] + frac * self.action_scale[:3] * a[:3]
+            R = Rotation.from_rotvec(frac * self.action_scale[3:] * a[3:6]).as_matrix() @ d0.site_xmat[site].reshape(3, 3)
+            d.qpos[:] = d0.qpos
+            d.qpos[qi] = q0
+            _ik_solve(m, d, site, qi, vi, lo + self._MARGIN, hi - self._MARGIN, p, None, np.zeros((3, m.nv)), np.zeros((3, m.nv)),
+                      self._ITERS, 5e-4, R_target=R, rot_tol=2e-3)
+            mujoco.mj_kinematics(m, d)
+            if np.linalg.norm(d.site_xpos[site] - p) < self._POS_TOL:
+                return d.qpos[qi].copy()
+            if first is None:
+                first = d.qpos[qi].copy()
+        dq = first - q0
+        return q0 + dq * min(1.0, self._SLOW_DQ / max(np.abs(dq).max(), 1e-9))
+
+    def step(self, action):
+        action = np.asarray(action, dtype=np.float64)
+        return self._env.step(np.concatenate([self.joint_target(action), action[6:]]))
+
+
 class AbsRot6dActionEnv:
     """정책 액션(월드 절대 목표 pos3 + rot6d + gripper1, DP 규약)을 지금 손끝 자세 기준 OSC delta 액션으로 바꿔 넘긴다.
 
@@ -100,12 +228,25 @@ class AbsRot6dActionEnv:
     7차원 액션(사람·0 액션)은 그대로 통과. 실제로 넣은 7차원 액션은 last_action(수집기가 기록한다).
     """
 
-    def __init__(self, env):
+    def __init__(self, env, obs_frame=False):
+        # obs_frame=True(상대 궤적 정책, 2026-12-04): 목표 회전이 관측 robot0_eef_quat 프레임 기준이다. 이 프레임은
+        # 컨트롤러 ref_ori와 고정 각도(손목 z축 90°)만큼 달라서, 회전 delta를 지금 관측 자세 기준으로 계산해야
+        # 기록 delta와 같아진다(R(d)·R_obs·R_obsᵀ = R(d)). 위치는 둘이 같은 점(grip site)이라 그대로.
         self._env = env
+        self.obs_frame = obs_frame
         self.last_action = None
+        self._last_obs = None
 
     def __getattr__(self, name):
         return getattr(self._env, name)
+
+    def reset(self, *args, **kwargs):
+        self._last_obs = self._env.reset(*args, **kwargs)
+        return self._last_obs
+
+    def reset_to(self, *args, **kwargs):
+        self._last_obs = self._env.reset_to(*args, **kwargs)
+        return self._last_obs
 
     def step(self, action):
         from scipy.spatial.transform import Rotation
@@ -114,12 +255,17 @@ class AbsRot6dActionEnv:
         if action.shape[-1] == 10:
             ctrl = self._env.env.robots[0].part_controllers["right"]
             ctrl.update(force=True)
-            scale = np.abs(ctrl.output_max - ctrl.output_min) / np.abs(ctrl.input_max - ctrl.input_min)
-            drot = Rotation.from_matrix(rot6d_to_matrix(action[3:9]) @ ctrl.ref_ori_mat.T).as_rotvec()
+            scale = getattr(self._env, "action_scale", None)   # IKActionEnv: 손끝 액션 스케일(관절 제어기 값이 아니다)
+            if scale is None:
+                scale = np.abs(ctrl.output_max - ctrl.output_min) / np.abs(ctrl.input_max - ctrl.input_min)
+            cur = Rotation.from_quat(self._last_obs["robot0_eef_quat"]).as_matrix() if self.obs_frame else ctrl.ref_ori_mat
+            drot = Rotation.from_matrix(rot6d_to_matrix(action[3:9]) @ cur.T).as_rotvec()
             delta = np.concatenate([action[:3] - ctrl.ref_pos, drot]) / scale
             action = np.concatenate([np.clip(delta, -1.0, 1.0), action[9:]])
         self.last_action = action.astype(np.float32)
-        return self._env.step(action)
+        out = self._env.step(action)
+        self._last_obs = out[0]
+        return out
 
 
 def make_image_env(env_name, robots, lowdim_keys, rgb_keys, camera_names, image_size=84, gripper_types=None, env_kwargs=None):
@@ -162,4 +308,5 @@ def make_image_env(env_name, robots, lowdim_keys, rgb_keys, camera_names, image_
         **kwargs,
     )
     _exclude_nut_yaw(env, nut_yaw_exclude)
+    _require_flat_nut(env)
     return env

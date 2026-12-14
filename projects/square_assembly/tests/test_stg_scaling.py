@@ -70,7 +70,7 @@ def test_assemble_cache_keeps_source_names_modes_and_rejects_mixed_meta(tmp_path
                                                       dict(cache=other_c, hdf5=other_h, name="demo_1", role="demo")])
 
 
-def _fake_plan(num_steps=100):
+def _fake_plan(num_steps=100, plan=None):
     """개입 demo_0..39(공통 demo_0..34), 정책 단독 성공 demo_40..49, 평가용 개입 demo_0·demo_10, 성공 demo_40."""
     from square_assembly.scripts.stg_scaling_sweep import plan_runs
     intv = [f"demo_{k}" for k in range(40)]
@@ -81,7 +81,11 @@ def _fake_plan(num_steps=100):
     for kind in ("delay", "immediate", "timeout"):
         names = pools["intv" if kind == "delay" else kind]
         caches[kind] = {"path": f"c/{kind}.vip.h5", "demos": ["demo_0", "demo_1"],
-                        "intv": {n: f"intv_{n}" for n in names}, "solo": {n: f"solo_{n}" for n in pools["solo"]}}
+                        "intv": {n: f"intv_{n}" for n in names}, "solo": {n: f"solo_{n}" for n in pools["solo"]},
+                        "frames": {"demo_0": 100, "demo_1": 100, **{f"intv_{n}": 50 for n in names},
+                                   **{f"solo_{n}": 20 for n in pools["solo"]}}}
+    if plan is not None:
+        return plan("random30", pools, heldout, caches, root="R")
     return plan_runs("random30", pools, heldout, caches, num_steps, root="R")
 
 
@@ -162,6 +166,23 @@ def test_false_progress_uses_chunk_means_and_skips_successful_branches():
     assert sum(s.get("hacky", 0) for s in stats.values()) == 1
     assert sum(s.get("branch_success", 0) for s in stats.values()) == 1
     assert sum(s.get("nb", 0) for s in stats.values()) == 3
+
+
+def test_false_success_counts_failed_branches_ending_at_success_level():
+    # 2026-11-22 사용자: 조금 내려간 것(출렁임·실제 접근)은 착각이 아니다 — 끝 8프레임 평균이 성공 수준(d ≤ 50)일 때만 센다
+    from square_assembly.scripts.eval_stg_scaling import FALSE_SUCCESS_D, ratio_metrics, unit_stats
+    assert FALSE_SUCCESS_D == 50
+    series = {"slight": ([300] * 10 + [290] * 10, [0] * 20), "deep": ([200] * 10 + [40] * 10, [0] * 20),
+              "edge": ([60] * 10 + [50] * 10, [0] * 20), "start_low": ([5] * 20, [0] * 20),
+              "hk": ([9] * 20, [0] * 20)}
+    episodes = {"slight": _ep("branch_t0", "demo_1", 2, False), "deep": _ep("branch_t0", "demo_2", 2, False),
+                "edge": _ep("branch_t_press", "demo_3", 2, False), "start_low": _ep("branch_t_press", "demo_4", 2, False),
+                "hk": _ep("branch_t0", "demo_5", 2, True, hacky=True)}
+    m = ratio_metrics(unit_stats(*_frames(series), episodes))
+    # 기존 ②는 slight·deep·edge(내려감)를 세고 처음부터 낮은 start_low는 못 센다. 새 지표는 deep·edge·start_low
+    assert m["false_progress"] == pytest.approx(3 / 4)
+    assert m["false_success"] == pytest.approx(3 / 4)
+    assert m["false_success/branch_t0"] == pytest.approx(1 / 2) and m["false_success/branch_t_press"] == 1
 
 
 def test_bootstrap_ci_brackets_the_point_and_is_reproducible():
@@ -256,3 +277,56 @@ def test_aggregate_averages_seeds_and_reports_ci(tmp_path):
     assert row["success_mae_lo"] == pytest.approx(15.0) and row["false_progress_mean"] == pytest.approx(0.5)
     assert row["n_train_samples_mean"] == pytest.approx(1000.5) and row["auroc_fail_vs_intv_mean"] == pytest.approx(0.6)
     assert (root / "summary.csv").exists()
+
+
+def test_sensitivity_plan_matches_epochs_and_adds_a_step_grid():
+    """(E) n마다 학습 프레임에 비례한 step(최대 n = 4,000, 하한 300), (G) n ∈ {0, 10, 최대} × step {1000, 2000, 8000}."""
+    from square_assembly.scripts.stg_scaling_sweep import plan_sensitivity
+    jobs, runs = _fake_plan(plan=plan_sensitivity)
+    main_jobs, main_runs = _fake_plan(num_steps=4000)
+    job = {j["id"]: j for j in jobs}
+    full = 200 + 33 * 50 + 9 * 20                                  # 최대 n: 데모 2 + 공통 개입 33 + 성공 9
+    e = [r for r in runs if r["arm"] == "E"]
+    assert {r["kind"] for r in e} == {"delay", "immediate", "timeout"} and {r["pairing"] for r in e} == {"same"}
+    assert all(job[r["job"]]["num_steps"] == 4000 for r in e if r["n"] == 42)
+    assert all(job[r["job"]]["num_steps"] == max(300, round(4000 * 200 / full)) for r in e if r["n"] == 0)
+    g = [r for r in runs if r["arm"] == "G"]
+    assert {r["n"] for r in g} == {0, 10, 42} and {r["steps"] for r in g} == {1000, 2000, 8000}
+    assert all(job[r["job"]]["num_steps"] == r["steps"] for r in g)
+    same = {(r["kind"], r["n"], r["order"], r["seed"]): r["rollouts"] for r in main_runs
+            if r["pairing"] == "same" and r["with_success"] and r["obs_parts"] == "all"}
+    assert all(r["rollouts"] == same[(r["kind"], r["n"], r["order"], r["seed"])] for r in runs)   # 본 스윕과 같은 에피소드
+    assert len(job) == len({j["id"] for j in jobs}) and len(e) == 3 * 6 * 10 and len(g) == 3 * 3 * 3 * 10
+
+
+def test_paired_differences_share_resamples_and_flag_cis_that_exclude_zero():
+    """짝(order, seed)마다 같은 재추출로 차이를 낸다: 단위마다 5스텝씩 나쁜 조건은 구간이 [5, 5], 같은 job이면 [0, 0]."""
+    from square_assembly.scripts.stg_scaling_paired import paired_rows
+
+    def units(offset):
+        return {f"rollout/demo_{k}": {"abs/intv_delay": (k + offset) * 10.0, "n/intv_delay": 10,
+                                      "fp": float(k % 2), "nb": 1} for k in range(6)}
+
+    runs, store = [], {}
+    for kind, offset in (("delay", 5), ("timeout", 0)):
+        for n in (0, 10):
+            for order, seed in ((0, 0), (0, 1), (1, 2)):
+                if kind == "timeout" and n == 10 and seed == 2:
+                    continue                                   # 짝이 없는 실행은 빠진다
+                job = f"n0_s{seed}" if n == 0 else f"{kind}_n{n}_s{seed}"
+                store[job] = units(0 if n == 0 else offset)
+                runs.append({"policy": "random30", "kind": kind, "n": n, "order": order, "seed": seed, "job": job})
+    comps = [{"name": "delay-timeout", "policy": "random30", "a": {"kind": "delay"}, "b": {"kind": "timeout"},
+              "by": ("n",)},
+             {"name": "improve", "policy": "random30", "a": {"kind": "delay", "n": 0},
+              "b": {"kind": "delay", "n": "max"}, "by": ()}]
+    rows = {(r["comparison"], str(r["n"]), r["metric"]): r
+            for r in paired_rows(runs, lambda r: store[r["job"]], comps, n_boot=200)}
+    same = rows[("delay-timeout", "0", "success_mae")]
+    assert same["diff"] == 0 and same["lo"] == same["hi"] == 0 and not same["excludes_zero"] and same["n_pairs"] == 3
+    worse = rows[("delay-timeout", "10", "success_mae")]
+    assert worse["n_pairs"] == 2 and worse["diff"] == pytest.approx(5.0)
+    assert worse["lo"] == pytest.approx(5.0) and worse["hi"] == pytest.approx(5.0) and worse["excludes_zero"]
+    assert rows[("delay-timeout", "10", "false_progress")]["diff"] == 0
+    up = rows[("improve", "0→10", "success_mae")]
+    assert up["diff"] == pytest.approx(-5.0) and up["a_mean"] == pytest.approx(2.5) and up["b_mean"] == pytest.approx(7.5)
