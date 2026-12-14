@@ -48,7 +48,9 @@ def run_oracle(env, state, actions, kw=None):
     obs = restore_exact(env, state, actions)
     orc = SquareAssemblyOracle(env, **{**_KW, **(kw or {})})
     orc.reset()
-    last = None
+    # 넘겨받을 때 이미 쥐고 있던 부위부터 센다 — 손잡이를 쥔 정책을 이어받아 놓기만 해 성공하면 오라클은 한 번도 안 쥐어
+    # 손잡이 성공이 실패로 셌다(실패 상태 13/90, 2026-12-14)
+    last = grasp_part(env.env)
     for t in range(MAX_STEPS):
         obs, *_ = env.step(orc(t, obs))
         last = grasp_part(env.env) or last
